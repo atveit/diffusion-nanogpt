@@ -1,5 +1,9 @@
 # Diffusion-NanoGPT
 
+<p align="center">
+  <img src="img/banner.jpg" width="680" alt="Diffusion-NanoGPT — Speedrun competition for Masked & Block Diffusion LMs" />
+</p>
+
 This repository hosts the **Diffusion-NanoGPT Speedrun** — a competitive benchmark inspired by [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt), searching for the fastest algorithms to train discrete **Masked Diffusion** and **Block Diffusion** language models on **8× NVIDIA H100 SXM GPUs** using the [FineWeb](https://huggingface.co/datasets/HuggingFaceFW/fineweb) dataset.
 
 > **Why a separate competition from `modded-nanogpt`?**
@@ -102,25 +106,26 @@ The starter baseline in [`train_diffusion.py`](train_diffusion.py) and [`diffusi
 
 | # | Record Time | Val NELBO | Description | Date | Log | Contributors |
 | - | - | - | - | - | - | - |
-| 0 | *Pending calibration* | — | Starter Block Diffusion ($B=16$) sprint baseline (`./run.sh block_sprint`) | — | [track_1a_block_sprint](records/track_1a_block_sprint/README.md) | Baseline |
+| 0 | 264.3 s *(calibration, 2000 steps)* | 4.062 *(target: $\le 3.40$)* | Starter Block Diffusion ($B=16$, 524M tok, `132 ms/step`, `CANARY: PASS`) | 12/03/26 | [2026-12-03_Baseline0](records/track_1a_block_sprint/2026-12-03_Baseline0/2a9c21ff-729e-47ed-8c80-2df5b5696ba0.txt) | @atveit |
 
 ### Track 1b: Block Diffusion Full ($B \ge 16$, $\le 3.28$ NELBO on 8×H100)
 
 | # | Record Time | Val NELBO | Description | Date | Log | Contributors |
 | - | - | - | - | - | - | - |
-| 0 | *Pending calibration* | — | Starter Block Diffusion ($B=16$) full baseline (`./run.sh block_full`) | — | [track_1b_block_full](records/track_1b_block_full/README.md) | Baseline |
+| 0 | 264.3 s *(calibration, 2000 steps)* | 4.062 *(target: $\le 3.28$)* | Starter Block Diffusion ($B=16$, 524M tok, `132 ms/step`, `CANARY: PASS`) | 12/03/26 | [2026-12-03_Baseline0](records/track_1b_block_full/2026-12-03_Baseline0/2a9c21ff-729e-47ed-8c80-2df5b5696ba0.txt) | @atveit |
 
 ### Track 2: Full Bidirectional MDLM ($\le 3.28$ NELBO on 8×H100)
 
 | # | Record Time | Val NELBO | Description | Date | Log | Contributors |
 | - | - | - | - | - | - | - |
-| 0 | *Pending calibration* | — | Starter Full MDLM baseline (`train_diffusion.py --track mdlm`) | — | [track_2_mdlm](records/track_2_mdlm/README.md) | Baseline |
+| 0 | 230.6 s *(calibration, 2600 steps)* | 4.034 *(target: $\le 3.28$)* | Starter Full MDLM (681M tok, `88.7 ms/step` = 2.95M tok/s, `CANARY: PASS`) | 12/03/26 | [2026-12-03_Baseline0](records/track_2_mdlm/2026-12-03_Baseline0/9708fc8e-a37c-4135-bac7-d828199255ce.txt) | @atveit |
 
 ### Track 3: Data-Constrained (20M Unique Tokens, $\le 5$ min on 8×H100)
 
 | # | Best Val NELBO | Time | Epochs | Description | Date | Log | Contributors |
 | - | - | - | - | - | - | - | - |
-| 0 | *Pending calibration* | — | — | Starter Data-Constrained MDLM baseline (`train_diffusion.py --track data_constrained`) | — | [track_3_data_constrained](records/track_3_data_constrained/README.md) | Baseline |
+| — | *4.654 best → 7.280 collapse* | *120.2 s* | *2.6 → 7.2* | *AR-on-20M Reference (same 12L/768d backbone; overfits hard by epoch 4)* | 12/03/26 | — | @atveit |
+| 0 | **4.718** *(4.983 @ 300 s)* | 67.0 s *(300.0 s cap)* | 9.8 *(44.1)* | Starter Data-Constrained MDLM (`CANARY: PASS`, stable across 44 epochs) | 12/03/26 | [2026-12-03_Baseline0](records/track_3_data_constrained/2026-12-03_Baseline0/8914e774-9df9-45b3-af54-f7a1f1a5bf4d.txt) | @atveit |
 
 ---
 

@@ -157,9 +157,7 @@ class DiffusionAttention(nn.Module):
         self.hdim = num_heads * head_dim
         self.attn_scale = attn_scale if attn_scale is not None else (0.12 if head_dim == 128 else head_dim**-0.5)
 
-        self.q = CastLinear(dim, self.hdim, bias=False)
-        self.k = CastLinear(dim, self.hdim, bias=False)
-        self.v = CastLinear(dim, self.hdim, bias=False)
+        self.qkv = CastLinear(dim, 3 * self.hdim, bias=False)
         self.proj = CastLinear(self.hdim, dim, bias=False)
         self.rotary = Rotary(head_dim)
         self.has_ve = has_ve
@@ -175,9 +173,7 @@ class DiffusionAttention(nn.Module):
         ve: Tensor | None = None,
     ) -> Tensor:
         bsz, seq_len, _ = x.shape
-        q = self.q(x).view(bsz, seq_len, self.num_heads, self.head_dim)
-        k = self.k(x).view(bsz, seq_len, self.num_heads, self.head_dim)
-        v = self.v(x).view(bsz, seq_len, self.num_heads, self.head_dim)
+        q, k, v = self.qkv(x).view(bsz, seq_len, 3, self.num_heads, self.head_dim).unbind(dim=2)
 
         if self.has_ve and ve is not None:
             lam = self.ve_lamb.type_as(v)
@@ -248,6 +244,33 @@ class DiffusionBlock(nn.Module):
         return x
 
 
+def _softcap_weighted_ce(
+    logits: Tensor,
+    targets: Tensor,
+    inv_t: Tensor,
+    cap: float,
+    real_vocab_size: int,
+    total_tokens: float,
+) -> Tensor:
+    logits_real = logits[:, :real_vocab_size].float()
+    if cap > 0:
+        logits_real = cap * logits_real * (logits_real.square() + cap * cap).rsqrt()
+    ce = F.cross_entropy(logits_real, targets, reduction="none")
+    return (ce * inv_t).sum() / total_tokens
+
+
+_COMPILED_SOFTCAP_CE = None
+
+
+def _get_softcap_ce(device: torch.device):
+    global _COMPILED_SOFTCAP_CE
+    if device.type != "cuda":
+        return _softcap_weighted_ce
+    if _COMPILED_SOFTCAP_CE is None:
+        _COMPILED_SOFTCAP_CE = torch.compile(_softcap_weighted_ce, dynamic=True)
+    return _COMPILED_SOFTCAP_CE
+
+
 class DiffusionGPT(nn.Module):
     """Modernized modded-nanogpt backbone for MDLM (Tracks 2 & 3) and Block Diffusion (Track 1)."""
 
@@ -287,6 +310,7 @@ class DiffusionGPT(nn.Module):
         self.time_embed = SinusoidalTimeEmbed(c.model_dim) if c.use_time_cond else None
         self.norm_out = RMSNorm(c.model_dim)
         self.lm_head = CastLinear(c.model_dim, c.vocab_size, bias=False)
+        self._compiled_backbone: Any = None
 
         self.reset_parameters()
 
@@ -298,9 +322,9 @@ class DiffusionGPT(nn.Module):
                 if name == "lm_head.weight" or name.endswith("proj.weight"):
                     p.zero_()
                 elif name == "embed.weight":
-                    p.normal_(mean=0.0, std=0.02)
+                    p.normal_(mean=0.0, std=1.0)
                 elif name.startswith("value_embeds."):
-                    p.normal_(mean=0.0, std=0.02)
+                    p.normal_(mean=0.0, std=0.5)
                 elif name == "time_embed.fc2.weight" or name.endswith(".bias"):
                     p.zero_()
                 elif name.endswith(".gains") or name == "skip_weights":
@@ -366,6 +390,37 @@ class DiffusionGPT(nn.Module):
 
         return self.norm_out(x)
 
+    def _use_compiled_backbone(self, seq_len: int, device: torch.device) -> bool:
+        return (
+            self._compiled_backbone is not None
+            and device.type == "cuda"
+            and seq_len >= 256
+        )
+
+    def _run_backbone(
+        self,
+        input_ids: Tensor,
+        positions: Tensor | None = None,
+        attn_mask: Tensor | None = None,
+        flex_block_mask: Any = None,
+        t_per_token: Tensor | None = None,
+    ) -> Tensor:
+        if self._use_compiled_backbone(input_ids.size(1), input_ids.device):
+            return self._compiled_backbone(
+                input_ids,
+                positions=positions,
+                attn_mask=attn_mask,
+                flex_block_mask=flex_block_mask,
+                t_per_token=t_per_token,
+            )
+        return self._forward_backbone(
+            input_ids,
+            positions=positions,
+            attn_mask=attn_mask,
+            flex_block_mask=flex_block_mask,
+            t_per_token=t_per_token,
+        )
+
     def _masked_nelbo_loss(
         self,
         hidden: Tensor,
@@ -376,17 +431,21 @@ class DiffusionGPT(nn.Module):
         """Gather masked hidden states BEFORE `lm_head` and compute exact 1/t NELBO."""
         flat_mask = mask.reshape(-1)
         flat_hidden = hidden.reshape(-1, hidden.size(-1))
-        if not bool(flat_mask.any()):
-            return flat_hidden.sum().float() * 0.0
 
         masked_h = flat_hidden[flat_mask]
         masked_targets = x_0.reshape(-1)[flat_mask].long()
         inv_t = (1.0 / t_per_token.reshape(-1)[flat_mask]).float()
 
-        logits = self._project_logits(masked_h)
-        logits_real = logits[:, : self.config.real_vocab_size]
-        ce = F.cross_entropy(logits_real, masked_targets, reduction="none")
-        return (ce * inv_t).sum() / float(x_0.numel())
+        logits = self.lm_head(masked_h)
+        loss_fn = _get_softcap_ce(masked_h.device)
+        return loss_fn(
+            logits,
+            masked_targets,
+            inv_t,
+            self.config.logit_softcap,
+            self.config.real_vocab_size,
+            float(x_0.numel()),
+        )
 
     def forward_mdlm_train(
         self,
@@ -415,12 +474,17 @@ class DiffusionGPT(nn.Module):
         flex_mask = None
         attn_mask = None
         if doc_ids is not None:
-            if self.config.use_flex_attention and device.type == "cuda":
+            use_flex = (
+                self.config.use_flex_attention
+                and device.type == "cuda"
+                and (self._compiled_backbone is None or self._use_compiled_backbone(seq_len, device))
+            )
+            if use_flex:
                 flex_mask = build_mdlm_flex_block_mask(doc_ids, seq_len, device)
             if flex_mask is None:
                 attn_mask = build_mdlm_attn_mask(doc_ids, seq_len, device)
 
-        hidden = self._forward_backbone(
+        hidden = self._run_backbone(
             x_noisy,
             positions=None,
             attn_mask=attn_mask,
@@ -469,12 +533,17 @@ class DiffusionGPT(nn.Module):
 
         flex_mask = None
         attn_mask = None
-        if self.config.use_flex_attention and device.type == "cuda":
+        use_flex = (
+            self.config.use_flex_attention
+            and device.type == "cuda"
+            and (self._compiled_backbone is None or self._use_compiled_backbone(2 * seq_len, device))
+        )
+        if use_flex:
             flex_mask = get_block_diffusion_flex_block_mask(seq_len, block_size, device)
         if flex_mask is None:
             attn_mask = get_block_diffusion_mask(seq_len, block_size, device)
 
-        hidden_both = self._forward_backbone(
+        hidden_both = self._run_backbone(
             x_both,
             positions=positions,
             attn_mask=attn_mask,
@@ -505,7 +574,7 @@ class DiffusionGPT(nn.Module):
             else:
                 t_per_token = t_tensor
 
-        hidden = self._forward_backbone(
+        hidden = self._run_backbone(
             x_noisy,
             positions=None,
             attn_mask=None,
@@ -547,12 +616,17 @@ class DiffusionGPT(nn.Module):
 
         flex_mask = None
         attn_mask = None
-        if self.config.use_flex_attention and device.type == "cuda":
+        use_flex = (
+            self.config.use_flex_attention
+            and device.type == "cuda"
+            and (self._compiled_backbone is None or self._use_compiled_backbone(2 * seq_len, device))
+        )
+        if use_flex:
             flex_mask = get_block_diffusion_flex_block_mask(seq_len, block_size, device)
         if flex_mask is None:
             attn_mask = get_block_diffusion_mask(seq_len, block_size, device)
 
-        hidden_both = self._forward_backbone(
+        hidden_both = self._run_backbone(
             x_both,
             positions=positions,
             attn_mask=attn_mask,

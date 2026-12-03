@@ -72,6 +72,19 @@ def _muon_compute_update(
     return update * aspect_scale
 
 
+_COMPILED_MUON_COMPUTE_UPDATE = None
+
+
+def _get_muon_compute_update(device: torch.device):
+    """Return a compiled `_muon_compute_update` on CUDA (lazily initialized) or eager on CPU."""
+    global _COMPILED_MUON_COMPUTE_UPDATE
+    if device.type != "cuda":
+        return _muon_compute_update
+    if _COMPILED_MUON_COMPUTE_UPDATE is None:
+        _COMPILED_MUON_COMPUTE_UPDATE = torch.compile(_muon_compute_update, dynamic=False)
+    return _COMPILED_MUON_COMPUTE_UPDATE
+
+
 class Muon(Optimizer):
     """Momentum Orthogonalized by Newton-Schulz (Muon) optimizer.
 
@@ -113,7 +126,8 @@ class Muon(Optimizer):
         state = self.state[p]
         if "momentum_buffer" not in state:
             state["momentum_buffer"] = torch.zeros_like(p)
-        update = _muon_compute_update(
+        compute_fn = _get_muon_compute_update(p.device)
+        update = compute_fn(
             p.grad,
             state["momentum_buffer"],
             momentum=group["momentum"],

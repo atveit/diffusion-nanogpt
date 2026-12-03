@@ -20,6 +20,7 @@ import os
 import sys
 import time
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 
 # Capture full source code ASAP before running anything (required by RULES.md §4.6).
@@ -189,8 +190,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--eval-batch-size",
         type=int,
-        default=16,
-        help="Per-rank batch size during evaluation (default: 16).",
+        default=32,
+        help="Per-rank batch size during evaluation (default: 32).",
     )
     parser.add_argument(
         "--compile",
@@ -236,15 +237,17 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--use-flex",
+        "--flex",
+        dest="use_flex",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Use FlexAttention on CUDA when available.",
+        default=None,
+        help="Use FlexAttention on CUDA when compiled (default: auto-enable on compiled CUDA).",
     )
     parser.add_argument(
         "--polar-express",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Use Polar Express orthogonalization schedule in Muon.",
+        default=True,
+        help="Use Polar Express orthogonalization schedule in Muon (default: enabled).",
     )
     parser.add_argument(
         "--cooldown-frac",
@@ -253,10 +256,40 @@ def parse_args() -> argparse.Namespace:
         help="Fraction of training steps spent in linear LR cooldown (default: 0.45).",
     )
     parser.add_argument(
+        "--lr-muon",
+        type=float,
+        default=0.05,
+        help="Muon learning rate for 2D block weights (default: 0.05).",
+    )
+    parser.add_argument(
+        "--lr-head",
+        type=float,
+        default=0.008,
+        help="AdamW learning rate for lm_head (default: 0.008).",
+    )
+    parser.add_argument(
+        "--lr-embed",
+        type=float,
+        default=0.6,
+        help="AdamW learning rate for token/value embeddings (default: 0.6).",
+    )
+    parser.add_argument(
+        "--train-t-min",
+        type=float,
+        default=0.05,
+        help="Minimum training noise level t_min (reduces 1/t variance; eval stays locked at 1e-3).",
+    )
+    parser.add_argument(
         "--log-dir",
         type=str,
         default="logs",
         help="Directory for run log files (default: logs).",
+    )
+    parser.add_argument(
+        "--save-checkpoint",
+        type=str,
+        default=None,
+        help="Optional path to save model checkpoint on rank 0 after final evaluation.",
     )
     parser.add_argument(
         "--max-train-seconds",
@@ -290,6 +323,8 @@ def _synthetic_batch_iterator(
 
 def main() -> int:
     args = parse_args()
+    if torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
     device, rank, world_size, use_dist = setup_distributed()
     is_master = rank == 0
 
@@ -312,6 +347,11 @@ def main() -> int:
         eval_passes = args.eval_passes if args.eval_passes is not None else 2
         warmup_steps = args.warmup_steps if args.warmup_steps is not None else 3
         use_compile = args.compile if args.compile is not None else (device.type == "cuda")
+    use_flex = (
+        args.use_flex
+        if args.use_flex is not None
+        else (device.type == "cuda" and use_compile)
+    )
 
     if args.track == "block":
         if args.block_size < MIN_BLOCK_SIZE:
@@ -365,7 +405,8 @@ def main() -> int:
         f"Config | steps={steps} | global_bs={batch_size} (local={local_batch_size}, "
         f"mbs={micro_batch_size}, accum={grad_accum_steps}) | seq_len={seq_len} | "
         f"block_size={args.block_size} | eval_passes={eval_passes} | "
-        f"compile={use_compile} | seed={args.seed}",
+        f"compile={use_compile} | flex={use_flex} | polar_express={args.polar_express} | "
+        f"seed={args.seed}",
         console=True,
         log=True,
     )
@@ -378,18 +419,25 @@ def main() -> int:
             model_dim=64,
             num_heads=2,
             head_dim=32,
-            use_flex_attention=args.use_flex,
+            use_flex_attention=use_flex,
         )
     else:
-        cfg = DiffusionConfig(use_flex_attention=args.use_flex)
+        cfg = DiffusionConfig(use_flex_attention=use_flex)
 
     seed_everything(args.seed)
     model = DiffusionGPT(cfg).to(device)
     if use_compile:
         # Standard torch.compile(dynamic=False) without banned inductor flags (RULES.md §4.4).
-        model._forward_backbone = torch.compile(model._forward_backbone, dynamic=False)  # type: ignore[method-assign]
+        # Stored separately so short canary checks (seq_len=64) run in eager mode without recompiling.
+        model._compiled_backbone = torch.compile(model._forward_backbone, dynamic=False)
 
-    optimizers = build_optimizers(model, polar_express=args.polar_express)
+    optimizers = build_optimizers(
+        model,
+        lr_embed=args.lr_embed,
+        lr_head=args.lr_head,
+        lr_muon=args.lr_muon,
+        polar_express=args.polar_express,
+    )
 
     # Prepare data streams and validation tokens (untimed setup).
     track3_stream: DataConstrainedTokenStream | None = None
@@ -445,9 +493,9 @@ def main() -> int:
 
     def run_training_microbatch(x_mb: torch.Tensor) -> torch.Tensor:
         if args.track == "block":
-            return model.forward_block_train(x_mb, block_size=args.block_size, eps=EVAL_EPS)
+            return model.forward_block_train(x_mb, block_size=args.block_size, eps=args.train_t_min)
         doc_ids = compute_doc_ids(x_mb) if args.doc_mask else None
-        return model.forward_mdlm_train(x_mb, doc_ids=doc_ids, eps=EVAL_EPS)
+        return model.forward_mdlm_train(x_mb, doc_ids=doc_ids, eps=args.train_t_min)
 
     def run_optimizer_step(step_idx: int, total_steps: int) -> None:
         if use_dist:
@@ -488,7 +536,13 @@ def main() -> int:
     seed_everything(args.seed)
     model.reset_parameters()
     broadcast_model(model, use_dist)
-    optimizers = build_optimizers(model, polar_express=args.polar_express)
+    optimizers = build_optimizers(
+        model,
+        lr_embed=args.lr_embed,
+        lr_head=args.lr_head,
+        lr_muon=args.lr_muon,
+        polar_express=args.polar_express,
+    )
     model.zero_grad(set_to_none=True)
 
     # -------------------------------------------------------------------------
@@ -616,6 +670,23 @@ def main() -> int:
     if track3_stream is not None:
         print0(f"TRACK3_EPOCHS: {track3_stream.epochs_seen:.4f}", console=True, log=True)
     print0("=" * 100, console=True, log=True)
+
+    if args.save_checkpoint:
+        if is_master:
+            ckpt_path = Path(args.save_checkpoint)
+            ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "config": asdict(cfg),
+                    "model": model.state_dict(),
+                    "track": args.track,
+                    "val_nelbo": final_res["nelbo"],
+                },
+                ckpt_path,
+            )
+            print0(f"Saved checkpoint to: {ckpt_path}", console=True, log=True)
+        if use_dist:
+            dist.barrier()
 
     if use_dist:
         dist.destroy_process_group()

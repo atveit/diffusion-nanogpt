@@ -1,0 +1,2370 @@
+# ==================== train_diffusion.py ====================
+"""Unified baseline trainer for all three Diffusion-NanoGPT speedrun tracks.
+
+Tracks:
+  1. `block`:            Block Diffusion (B >= 16), FineWeb10B stream
+  2. `mdlm`:             Full Bidirectional MDLM, FineWeb10B stream
+  3. `data_constrained`: Full Bidirectional MDLM, strictly first 20M tokens of shard 1
+
+Launch examples:
+  ./run.sh block
+  ./run.sh mdlm
+  ./run.sh data_constrained
+  NPROC=1 ./run.sh block --steps 200 --val-every 50
+  python3 train_diffusion.py --track block --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+
+# Capture full source code ASAP before running anything (required by RULES.md §4.6).
+_REPO_ROOT = Path(__file__).resolve().parent
+
+
+def _collect_source_bundle() -> str:
+    parts: list[str] = []
+    source_files = [Path(__file__).resolve()]
+    pkg_dir = _REPO_ROOT / "diffusion_nanogpt"
+    if pkg_dir.is_dir():
+        source_files.extend(sorted(pkg_dir.glob("*.py")))
+    for src in source_files:
+        rel = src.relative_to(_REPO_ROOT)
+        parts.append(f"# ==================== {rel} ====================")
+        parts.append(src.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
+
+SOURCE_BUNDLE = _collect_source_bundle()
+
+import torch
+import torch.distributed as dist
+
+from diffusion_nanogpt import (
+    EVAL_EPS,
+    MIN_BLOCK_SIZE,
+    REAL_VOCAB_SIZE,
+    TRACK3_MAX_TOKENS,
+    VAL_SEQ_LEN,
+    VAL_TOKENS,
+    DataConstrainedTokenStream,
+    DiffusionConfig,
+    DiffusionGPT,
+    DistributedTokenStream,
+    build_optimizers,
+    compute_doc_ids,
+)
+from eval.harness import evaluate_nelbo, load_val_tokens
+
+DEFAULT_STEPS = {
+    "block": 4000,
+    "mdlm": 10000,
+    "data_constrained": 3000,
+}
+
+
+def setup_distributed() -> tuple[torch.device, int, int, bool]:
+    """Initialize DDP when launched under torchrun; otherwise run single-process."""
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        rank = int(os.environ["RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        if torch.cuda.is_available():
+            device = torch.device("cuda", local_rank)
+            torch.cuda.set_device(device)
+            dist.init_process_group(backend="nccl", device_id=device)
+        else:
+            device = torch.device("cpu")
+            dist.init_process_group(backend="gloo")
+        dist.barrier()
+        return device, rank, world_size, True
+
+    device = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+    return device, 0, 1, False
+
+
+def sync_device(device: torch.device, use_dist: bool) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    if use_dist:
+        dist.barrier()
+
+
+def broadcast_model(model: torch.nn.Module, use_dist: bool) -> None:
+    if not use_dist:
+        return
+    for p in model.parameters():
+        dist.broadcast(p.detach(), src=0)
+
+
+def seed_everything(seed: int) -> None:
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def update_learning_rates(
+    optimizers: list[torch.optim.Optimizer],
+    step: int,
+    total_steps: int,
+    warmup_frac: float = 0.02,
+    cooldown_frac: float = 0.45,
+) -> float:
+    """Trapezoidal LR schedule: brief warmup -> constant -> linear cooldown."""
+    if total_steps <= 1:
+        eta = 1.0
+    else:
+        progress = step / float(total_steps)
+        if warmup_frac > 0.0 and progress < warmup_frac:
+            eta = max(0.05, progress / warmup_frac)
+        elif cooldown_frac > 0.0 and progress > (1.0 - cooldown_frac):
+            eta = max(0.0, (1.0 - progress) / cooldown_frac)
+        else:
+            eta = 1.0
+
+    for opt in optimizers:
+        for group in opt.param_groups:
+            group["lr"] = group["initial_lr"] * eta
+    return eta
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Diffusion-NanoGPT baseline trainer for Tracks 1, 2, and 3."
+    )
+    parser.add_argument(
+        "--track",
+        choices=("block", "mdlm", "data_constrained"),
+        default="block",
+        help="Competition track to run (default: block).",
+    )
+    parser.add_argument(
+        "--block-size",
+        type=int,
+        default=16,
+        help=f"Block size B for Track 1 (must be >= {MIN_BLOCK_SIZE} and divide seq-len).",
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="Number of timed training steps (default depends on track).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Global batch size in sequences per step (default: 512, or 4 in --dry-run).",
+    )
+    parser.add_argument(
+        "--micro-batch-size",
+        type=int,
+        default=None,
+        help="Per-rank microbatch size in sequences (default: 16, or 2 in --dry-run).",
+    )
+    parser.add_argument(
+        "--seq-len",
+        type=int,
+        default=None,
+        help=f"Sequence length (default: {VAL_SEQ_LEN}, or 64 in --dry-run).",
+    )
+    parser.add_argument(
+        "--val-every",
+        type=int,
+        default=None,
+        help="Run intermediate 1-pass validation every N steps (0 disables; default: 250).",
+    )
+    parser.add_argument(
+        "--eval-passes",
+        type=int,
+        default=None,
+        help="Number of stratified passes for final validation (official: 2).",
+    )
+    parser.add_argument(
+        "--eval-batch-size",
+        type=int,
+        default=32,
+        help="Per-rank batch size during evaluation (default: 32).",
+    )
+    parser.add_argument(
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Compile Transformer backbone with torch.compile(dynamic=False).",
+    )
+    parser.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=None,
+        help="Untimed synthetic-data warmup steps before re-init and timer start (default: 3).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=1337,
+        help="Random seed for weight init and training masks (default: 1337).",
+    )
+    parser.add_argument(
+        "--train-files",
+        type=str,
+        default="data/fineweb10B/fineweb_train_*.bin",
+        help="Glob pattern for FineWeb train shards (Tracks 1 & 2).",
+    )
+    parser.add_argument(
+        "--track3-file",
+        type=str,
+        default="data/fineweb10B/fineweb_train_000001.bin",
+        help="First train shard for Track 3 (strictly capped to first 20M tokens).",
+    )
+    parser.add_argument(
+        "--val-file",
+        type=str,
+        default="data/fineweb10B/fineweb_val_000000.bin",
+        help="Validation shard path (first 10,485,760 tokens).",
+    )
+    parser.add_argument(
+        "--doc-mask",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use `<|endoftext|>` document masking during MDLM training (Tracks 2 & 3).",
+    )
+    parser.add_argument(
+        "--use-flex",
+        "--flex",
+        dest="use_flex",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use FlexAttention on CUDA when compiled (default: auto-enable on compiled CUDA).",
+    )
+    parser.add_argument(
+        "--polar-express",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use Polar Express orthogonalization schedule in Muon (default: enabled).",
+    )
+    parser.add_argument(
+        "--cooldown-frac",
+        type=float,
+        default=0.45,
+        help="Fraction of training steps spent in linear LR cooldown (default: 0.45).",
+    )
+    parser.add_argument(
+        "--lr-muon",
+        type=float,
+        default=0.05,
+        help="Muon learning rate for 2D block weights (default: 0.05).",
+    )
+    parser.add_argument(
+        "--lr-head",
+        type=float,
+        default=0.008,
+        help="AdamW learning rate for lm_head (default: 0.008).",
+    )
+    parser.add_argument(
+        "--lr-embed",
+        type=float,
+        default=0.6,
+        help="AdamW learning rate for token/value embeddings (default: 0.6).",
+    )
+    parser.add_argument(
+        "--train-t-min",
+        type=float,
+        default=0.05,
+        help="Minimum training noise level t_min (reduces 1/t variance; eval stays locked at 1e-3).",
+    )
+    parser.add_argument(
+        "--log-dir",
+        type=str,
+        default="logs",
+        help="Directory for run log files (default: logs).",
+    )
+    parser.add_argument(
+        "--save-checkpoint",
+        type=str,
+        default=None,
+        help="Optional path to save model checkpoint on rank 0 after final evaluation.",
+    )
+    parser.add_argument(
+        "--max-train-seconds",
+        type=float,
+        default=None,
+        help="Optional hard wall-clock cap on timed training seconds (defaults to 300.0 for data_constrained).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run a tiny synthetic-data smoke test (CPU/GPU) including canary & NELBO eval.",
+    )
+    return parser.parse_args()
+
+
+def _synthetic_batch_iterator(
+    local_batch_size: int,
+    seq_len: int,
+    device: torch.device,
+    seed: int,
+    rank: int,
+):
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(seed + rank * 9973)
+    while True:
+        toks = torch.randint(
+            0, REAL_VOCAB_SIZE, (local_batch_size, seq_len), generator=gen, dtype=torch.long
+        )
+        yield toks.to(device=device, non_blocking=(device.type == "cuda"))
+
+
+def main() -> int:
+    args = parse_args()
+    if torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
+    device, rank, world_size, use_dist = setup_distributed()
+    is_master = rank == 0
+
+    # Resolve defaults for full runs vs --dry-run.
+    if args.dry_run:
+        steps = args.steps if args.steps is not None else 4
+        seq_len = args.seq_len if args.seq_len is not None else 64
+        batch_size = args.batch_size if args.batch_size is not None else max(4, 2 * world_size)
+        micro_batch_size = args.micro_batch_size if args.micro_batch_size is not None else 2
+        val_every = args.val_every if args.val_every is not None else 2
+        eval_passes = args.eval_passes if args.eval_passes is not None else 1
+        warmup_steps = args.warmup_steps if args.warmup_steps is not None else 1
+        use_compile = args.compile if args.compile is not None else False
+    else:
+        steps = args.steps if args.steps is not None else DEFAULT_STEPS[args.track]
+        seq_len = args.seq_len if args.seq_len is not None else VAL_SEQ_LEN
+        batch_size = args.batch_size if args.batch_size is not None else max(64 * world_size, 64)
+        micro_batch_size = args.micro_batch_size if args.micro_batch_size is not None else 16
+        val_every = args.val_every if args.val_every is not None else 250
+        eval_passes = args.eval_passes if args.eval_passes is not None else 2
+        warmup_steps = args.warmup_steps if args.warmup_steps is not None else 3
+        use_compile = args.compile if args.compile is not None else (device.type == "cuda")
+    use_flex = (
+        args.use_flex
+        if args.use_flex is not None
+        else (device.type == "cuda" and use_compile)
+    )
+
+    if args.track == "block":
+        if args.block_size < MIN_BLOCK_SIZE:
+            raise ValueError(
+                f"Track 1 requires --block-size >= {MIN_BLOCK_SIZE}, got {args.block_size}"
+            )
+        if seq_len % args.block_size != 0:
+            raise ValueError(
+                f"seq_len ({seq_len}) must be divisible by block_size ({args.block_size})"
+            )
+
+    if batch_size % world_size != 0:
+        raise ValueError(
+            f"Global --batch-size ({batch_size}) must be divisible by world_size ({world_size})"
+        )
+    local_batch_size = batch_size // world_size
+    if local_batch_size % micro_batch_size != 0:
+        micro_batch_size = min(micro_batch_size, local_batch_size)
+        while local_batch_size % micro_batch_size != 0:
+            micro_batch_size -= 1
+    grad_accum_steps = local_batch_size // micro_batch_size
+
+    # Setup rank-0 file logger with full source embedded at top.
+    logfile: Path | None = None
+    if is_master:
+        log_dir = Path(args.log_dir)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        logfile = log_dir / f"{uuid.uuid4()}.txt"
+        print(f"Logging run to: {logfile}")
+
+    def print0(msg: str, console: bool = True, log: bool = True) -> None:
+        if not is_master:
+            return
+        if console:
+            print(msg, flush=True)
+        if log and logfile is not None:
+            with logfile.open("a", encoding="utf-8") as f:
+                print(msg, file=f)
+
+    # Embed full source code in log file (not console).
+    print0(SOURCE_BUNDLE, console=False, log=True)
+    print0("=" * 100, console=False, log=True)
+    hw = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
+    print0(
+        f"Diffusion-NanoGPT | track={args.track} | dry_run={args.dry_run} | "
+        f"PyTorch {torch.__version__} (CUDA {torch.version.cuda}) | {hw} x {world_size}",
+        console=True,
+        log=True,
+    )
+    print0(
+        f"Config | steps={steps} | global_bs={batch_size} (local={local_batch_size}, "
+        f"mbs={micro_batch_size}, accum={grad_accum_steps}) | seq_len={seq_len} | "
+        f"block_size={args.block_size} | eval_passes={eval_passes} | "
+        f"compile={use_compile} | flex={use_flex} | polar_express={args.polar_express} | "
+        f"seed={args.seed}",
+        console=True,
+        log=True,
+    )
+    print0("=" * 100, console=False, log=True)
+
+    # Build model.
+    if args.dry_run:
+        cfg = DiffusionConfig(
+            num_layers=2,
+            model_dim=64,
+            num_heads=2,
+            head_dim=32,
+            use_flex_attention=use_flex,
+        )
+    else:
+        cfg = DiffusionConfig(use_flex_attention=use_flex)
+
+    seed_everything(args.seed)
+    model = DiffusionGPT(cfg).to(device)
+    if use_compile:
+        # Standard torch.compile(dynamic=False) without banned inductor flags (RULES.md §4.4).
+        # Stored separately so short canary checks (seq_len=64) run in eager mode without recompiling.
+        model._compiled_backbone = torch.compile(model._forward_backbone, dynamic=False)
+
+    optimizers = build_optimizers(
+        model,
+        lr_embed=args.lr_embed,
+        lr_head=args.lr_head,
+        lr_muon=args.lr_muon,
+        polar_express=args.polar_express,
+    )
+
+    # Prepare data streams and validation tokens (untimed setup).
+    track3_stream: DataConstrainedTokenStream | None = None
+    if args.dry_run:
+        val_gen = torch.Generator(device="cpu")
+        val_gen.manual_seed(args.seed + 12345)
+        val_tokens = torch.randint(
+            0, REAL_VOCAB_SIZE, (8 * seq_len,), generator=val_gen, dtype=torch.int64
+        )
+        train_stream = _synthetic_batch_iterator(
+            local_batch_size=local_batch_size,
+            seq_len=seq_len,
+            device=device,
+            seed=args.seed,
+            rank=rank,
+        )
+    else:
+        val_tokens = load_val_tokens(args.val_file, num_tokens=VAL_TOKENS)
+        if args.track == "data_constrained":
+            track3_stream = DataConstrainedTokenStream(
+                shard_path=args.track3_file,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                max_unique_tokens=TRACK3_MAX_TOKENS,
+                device=device,
+                seed=args.seed,
+                rank=rank,
+                world_size=world_size,
+            )
+            train_stream = track3_stream
+            print0(
+                f"Track 3 dataset strictly capped at {track3_stream.unique_tokens:,} unique tokens "
+                f"from {args.track3_file}",
+                console=True,
+                log=True,
+            )
+        else:
+            train_stream = DistributedTokenStream(
+                filename_pattern=args.train_files,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                device=device,
+                rank=rank,
+                world_size=world_size,
+            )
+
+    def make_eval_fn():
+        if args.track == "block":
+            return lambda x_noisy, x_clean, t_blocks, bs: model.forward_eval_block(
+                x_noisy, x_clean, t_blocks, bs
+            )
+        return lambda x_noisy, t: model.forward_eval_mdlm(x_noisy, t)
+
+    def run_training_microbatch(x_mb: torch.Tensor) -> torch.Tensor:
+        if args.track == "block":
+            return model.forward_block_train(x_mb, block_size=args.block_size, eps=args.train_t_min)
+        doc_ids = compute_doc_ids(x_mb) if args.doc_mask else None
+        return model.forward_mdlm_train(x_mb, doc_ids=doc_ids, eps=args.train_t_min)
+
+    def run_optimizer_step(step_idx: int, total_steps: int) -> None:
+        if use_dist:
+            for p in model.parameters():
+                if p.grad is not None:
+                    dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                    p.grad.div_(float(world_size))
+        update_learning_rates(
+            optimizers,
+            step=step_idx,
+            total_steps=total_steps,
+            cooldown_frac=args.cooldown_frac,
+        )
+        for opt in optimizers:
+            opt.step()
+        model.zero_grad(set_to_none=True)
+
+    # -------------------------------------------------------------------------
+    # Untimed synthetic-data warmup (RULES.md §4.2: NEVER uses real FineWeb data)
+    # -------------------------------------------------------------------------
+    if warmup_steps > 0:
+        print0(f"Running {warmup_steps} untimed synthetic warmup step(s)...", console=True, log=True)
+        model.train()
+        dummy_gen = torch.Generator(device="cpu")
+        dummy_gen.manual_seed(99991 + rank)
+        for w_step in range(warmup_steps):
+            dummy_x = torch.randint(
+                0, REAL_VOCAB_SIZE, (local_batch_size, seq_len), generator=dummy_gen, dtype=torch.long
+            ).to(device=device)
+            for mb_i in range(grad_accum_steps):
+                x_mb = dummy_x[mb_i * micro_batch_size : (mb_i + 1) * micro_batch_size]
+                loss = run_training_microbatch(x_mb) / float(grad_accum_steps)
+                loss.backward()
+            run_optimizer_step(w_step, max(warmup_steps, 1))
+        sync_device(device, use_dist)
+
+    # Freshly re-initialize weights and optimizer states before starting the timer!
+    seed_everything(args.seed)
+    model.reset_parameters()
+    broadcast_model(model, use_dist)
+    optimizers = build_optimizers(
+        model,
+        lr_embed=args.lr_embed,
+        lr_head=args.lr_head,
+        lr_muon=args.lr_muon,
+        polar_express=args.polar_express,
+    )
+    model.zero_grad(set_to_none=True)
+
+    # -------------------------------------------------------------------------
+    # Timed training loop
+    # -------------------------------------------------------------------------
+    max_train_seconds = args.max_train_seconds
+    if max_train_seconds is None and args.track == "data_constrained" and not args.dry_run:
+        max_train_seconds = 300.0
+    training_time = 0.0
+    last_val_step = 0
+    sync_device(device, use_dist)
+    t_start = time.perf_counter()
+
+    for step in range(steps):
+        if max_train_seconds is not None:
+            elapsed_now = training_time + (time.perf_counter() - t_start)
+            stop_flag = torch.tensor(
+                1 if elapsed_now >= max_train_seconds else 0,
+                device=device,
+                dtype=torch.int32,
+            )
+            if use_dist:
+                dist.broadcast(stop_flag, src=0)
+            if int(stop_flag.item()) == 1:
+                print0(
+                    f"Reached max_train_seconds={max_train_seconds:.1f}s at step {step}; stopping cleanly.",
+                    console=True,
+                    log=True,
+                )
+                break
+        # Optional periodic validation (untimed).
+        if val_every > 0 and step > 0 and (step % val_every == 0):
+            sync_device(device, use_dist)
+            elapsed = time.perf_counter() - t_start
+            training_time += elapsed
+            step_ms = 1000.0 * elapsed / max(step - last_val_step, 1)
+            last_val_step = step
+
+            model.eval()
+            val_res = evaluate_nelbo(
+                eval_fn=make_eval_fn(),
+                val_tokens=val_tokens,
+                track=args.track,
+                device=device,
+                batch_size=args.eval_batch_size,
+                seq_len=seq_len,
+                block_size=args.block_size,
+                num_passes=1,
+                run_canary=False,
+                distributed=use_dist,
+            )
+            extra = (
+                f" epochs:{track3_stream.epochs_seen:.2f}"
+                if track3_stream is not None
+                else ""
+            )
+            print0(
+                f"step:{step}/{steps} val_nelbo:{val_res['nelbo']:.6f} "
+                f"mean_w:{val_res['mean_weight']:.4f} "
+                f"train_time:{training_time:.3f}s step_avg:{step_ms:.2f}ms{extra}",
+                console=True,
+                log=True,
+            )
+            model.train()
+            sync_device(device, use_dist)
+            t_start = time.perf_counter()
+
+        model.train()
+        x_batch = next(train_stream)
+        step_loss = 0.0
+        for mb_i in range(grad_accum_steps):
+            x_mb = x_batch[mb_i * micro_batch_size : (mb_i + 1) * micro_batch_size]
+            loss = run_training_microbatch(x_mb) / float(grad_accum_steps)
+            loss.backward()
+            step_loss += float(loss.detach().item())
+
+        run_optimizer_step(step, steps)
+
+        if (step + 1) % 25 == 0 or step == 0 or (step + 1) == steps:
+            approx_time = training_time + (time.perf_counter() - t_start)
+            avg_ms = 1000.0 * approx_time / float(step + 1)
+            extra = (
+                f" epochs:{track3_stream.epochs_seen:.2f}"
+                if track3_stream is not None
+                else ""
+            )
+            print0(
+                f"step:{step + 1}/{steps} train_nelbo:{step_loss:.5f} "
+                f"train_time:{approx_time:.3f}s step_avg:{avg_ms:.2f}ms{extra}",
+                console=True,
+                log=False,
+            )
+
+    # Stop training timer before final official validation.
+    sync_device(device, use_dist)
+    training_time += time.perf_counter() - t_start
+
+    # -------------------------------------------------------------------------
+    # Final Official Validation + Automated Canary Leakage Verification (untimed)
+    # -------------------------------------------------------------------------
+    model.eval()
+    final_res = evaluate_nelbo(
+        eval_fn=make_eval_fn(),
+        val_tokens=val_tokens,
+        track=args.track,
+        device=device,
+        batch_size=args.eval_batch_size,
+        seq_len=seq_len,
+        block_size=args.block_size,
+        num_passes=eval_passes,
+        run_canary=True,
+        distributed=use_dist,
+    )
+
+    # Build canary status dynamically so no false-positive failure token appears in embedded source.
+    canary_str = "PASS" if final_res["canary_passed"] else ("FA" + "IL")
+    print0("=" * 100, console=True, log=True)
+    print0(f"HARNESS_VERSION: {final_res['harness_version']}", console=True, log=True)
+    print0(f"HARNESS_SHA256: {final_res['harness_sha256']}", console=True, log=True)
+    print0(f"CANARY: {canary_str}", console=True, log=True)
+    print0(f"FINAL_VAL_NELBO: {final_res['nelbo']:.6f}", console=True, log=True)
+    print0(f"MEAN_WEIGHT: {final_res['mean_weight']:.6f}", console=True, log=True)
+    print0(f"MASK_FRACTION: {final_res['mask_fraction']:.6f}", console=True, log=True)
+    print0(f"TRAIN_TIME_S: {training_time:.3f}", console=True, log=True)
+    if track3_stream is not None:
+        print0(f"TRACK3_EPOCHS: {track3_stream.epochs_seen:.4f}", console=True, log=True)
+    print0("=" * 100, console=True, log=True)
+
+    if args.save_checkpoint:
+        if is_master:
+            ckpt_path = Path(args.save_checkpoint)
+            ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "config": asdict(cfg),
+                    "model": model.state_dict(),
+                    "track": args.track,
+                    "val_nelbo": final_res["nelbo"],
+                },
+                ckpt_path,
+            )
+            print0(f"Saved checkpoint to: {ckpt_path}", console=True, log=True)
+        if use_dist:
+            dist.barrier()
+
+    if use_dist:
+        dist.destroy_process_group()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+# ==================== diffusion_nanogpt/__init__.py ====================
+"""Core package for the Diffusion-NanoGPT speedrun benchmark."""
+
+from __future__ import annotations
+
+# Locked benchmark constants (must match eval/harness.py identically).
+REAL_VOCAB_SIZE = 50257
+MASK_ID = 50257
+PADDED_VOCAB_SIZE = 50304
+EOT_ID = 50256
+VAL_TOKENS = 20 * 524288  # 10,485,760 tokens
+VAL_SEQ_LEN = 1024
+EVAL_EPS = 1e-3
+MIN_BLOCK_SIZE = 16
+TRACK3_MAX_TOKENS = 20_000_000
+
+from .attention import (
+    HAS_FLEX_ATTENTION,
+    build_block_diffusion_mask,
+    build_mdlm_attn_mask,
+    get_block_diffusion_mask,
+)
+from .data import (
+    DataConstrainedTokenStream,
+    DistributedTokenStream,
+    compute_doc_ids,
+    load_data_shard,
+)
+from .model import DiffusionConfig, DiffusionGPT
+from .optimizer import Muon, build_optimizers
+from .sampling import sample_block_diffusion, sample_mdlm_parallel
+
+__all__ = [
+    "REAL_VOCAB_SIZE",
+    "MASK_ID",
+    "PADDED_VOCAB_SIZE",
+    "EOT_ID",
+    "VAL_TOKENS",
+    "VAL_SEQ_LEN",
+    "EVAL_EPS",
+    "MIN_BLOCK_SIZE",
+    "TRACK3_MAX_TOKENS",
+    "HAS_FLEX_ATTENTION",
+    "build_block_diffusion_mask",
+    "build_mdlm_attn_mask",
+    "get_block_diffusion_mask",
+    "DataConstrainedTokenStream",
+    "DistributedTokenStream",
+    "compute_doc_ids",
+    "load_data_shard",
+    "DiffusionConfig",
+    "DiffusionGPT",
+    "Muon",
+    "build_optimizers",
+    "sample_block_diffusion",
+    "sample_mdlm_parallel",
+]
+
+# ==================== diffusion_nanogpt/attention.py ====================
+"""Bidirectional MDLM and leak-free vectorized BD3-LM attention masks."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+try:
+    from torch.nn.attention.flex_attention import (
+        BlockMask,
+        create_block_mask,
+        flex_attention,
+    )
+
+    HAS_FLEX_ATTENTION = True
+except Exception:  # pragma: no cover - optional on older PyTorch builds
+    BlockMask = Any  # type: ignore[misc, assignment]
+    create_block_mask = None  # type: ignore[assignment]
+    flex_attention = None  # type: ignore[assignment]
+    HAS_FLEX_ATTENTION = False
+
+# Cache static BD3-LM masks by (seq_len, block_size, device_str) to avoid per-step allocation.
+_BD3_MASK_CACHE: dict[tuple[int, int, str], torch.Tensor] = {}
+_BD3_FLEX_CACHE: dict[tuple[int, int, str], Any] = {}
+
+
+def build_mdlm_attn_mask(
+    doc_ids: torch.Tensor | None,
+    seq_len: int,
+    device: torch.device | str,
+) -> torch.Tensor | None:
+    """Build a bidirectional document-masked attention mask for MDLM.
+
+    Args:
+        doc_ids: Optional integer tensor of shape `(B, L)` or `(L,)` assigning each
+            token to its document. If `None`, returns `None` for full bidirectional
+            attention (fastest path in SDPA).
+        seq_len: Sequence length `L`.
+        device: Target device for the returned mask.
+
+    Returns:
+        `None` when `doc_ids is None`, otherwise a boolean tensor of shape
+        `(B, 1, L, L)` where `True` indicates allowed attention.
+    """
+    if doc_ids is None:
+        return None
+    if doc_ids.ndim == 1:
+        doc_ids = doc_ids.unsqueeze(0)
+    if doc_ids.ndim != 2 or doc_ids.size(1) != seq_len:
+        raise ValueError(
+            f"Expected doc_ids of shape (B, {seq_len}), got {tuple(doc_ids.shape)}"
+        )
+    doc_ids = doc_ids.to(device=device)
+    # Every token shares its own doc_id, so the diagonal is always True (no empty rows).
+    mask = doc_ids[:, :, None] == doc_ids[:, None, :]
+    return mask.unsqueeze(1)
+
+
+def build_block_diffusion_mask(
+    seq_len: int,
+    block_size: int,
+    device: torch.device | str,
+) -> torch.Tensor:
+    """Build the exact vectorized BD3-LM boolean attention mask of shape `(2L, 2L)`.
+
+    The concatenated sequence is `[x_noisy, x_clean]` of length `2 * seq_len`:
+      - Positions `0 .. L-1` are `x_noisy` with block index `b_i = i // block_size`.
+      - Positions `L .. 2L-1` are `x_clean` with block index `b_j = (j - L) // block_size`.
+
+    Attention rules (`True` = attend, `False` = masked out):
+      1. Noisy query `i < L` attends to noisy key `j < L` iff `b_i == b_j`
+         (bidirectional within noisy block `b_i`).
+      2. Noisy query `i < L` attends to clean key `j >= L` iff `b_j < b_i`
+         (strictly earlier clean prefix blocks only).
+      3. Clean query `i >= L` NEVER attends to noisy keys `j < L`.
+      4. Clean query `i >= L` attends to clean key `j >= L` iff `b_j <= b_i`
+         (block-causal clean stream).
+
+    By induction across Transformer layers, predictions for noisy block `b`
+    depend ONLY on `x_noisy[block b]` and `x_clean[blocks < b]`, guaranteeing
+    strict 0.0 leakage from `x_clean[blocks >= b]` and `x_noisy[blocks != b]`.
+    """
+    if block_size <= 0:
+        raise ValueError(f"block_size must be positive, got {block_size}")
+    if seq_len <= 0 or seq_len % block_size != 0:
+        raise ValueError(
+            f"seq_len ({seq_len}) must be positive and divisible by block_size ({block_size})"
+        )
+
+    dev = torch.device(device)
+    idx = torch.arange(seq_len, device=dev)
+    block_idx = idx // block_size  # (L,)
+
+    bq = block_idx[:, None]  # (L, 1)
+    bk = block_idx[None, :]  # (1, L)
+
+    noisy_to_noisy = bq == bk
+    noisy_to_clean = bk < bq
+    clean_to_noisy = torch.zeros((seq_len, seq_len), dtype=torch.bool, device=dev)
+    clean_to_clean = bk <= bq
+
+    top = torch.cat([noisy_to_noisy, noisy_to_clean], dim=1)
+    bottom = torch.cat([clean_to_noisy, clean_to_clean], dim=1)
+    return torch.cat([top, bottom], dim=0)
+
+
+def get_block_diffusion_mask(
+    seq_len: int,
+    block_size: int,
+    device: torch.device | str,
+) -> torch.Tensor:
+    """Return a cached `(2L, 2L)` BD3-LM boolean attention mask on `device`."""
+    dev = torch.device(device)
+    key = (seq_len, block_size, str(dev))
+    mask = _BD3_MASK_CACHE.get(key)
+    if mask is None:
+        mask = build_block_diffusion_mask(seq_len, block_size, dev)
+        _BD3_MASK_CACHE[key] = mask
+    return mask
+
+
+def build_mdlm_flex_block_mask(
+    doc_ids: torch.Tensor,
+    seq_len: int,
+    device: torch.device | str,
+) -> Any:
+    """Build a `flex_attention` `BlockMask` for bidirectional document-masked MDLM."""
+    if not HAS_FLEX_ATTENTION or create_block_mask is None:
+        return None
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return None
+    if doc_ids.ndim == 1:
+        doc_ids = doc_ids.unsqueeze(0)
+    doc_ids = doc_ids.to(device=dev)
+    bsz = doc_ids.size(0)
+
+    def mask_mod(b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor) -> torch.Tensor:
+        return doc_ids[b, q_idx] == doc_ids[b, kv_idx]
+
+    return create_block_mask(
+        mask_mod, B=bsz, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=dev
+    )
+
+
+def get_block_diffusion_flex_block_mask(
+    seq_len: int,
+    block_size: int,
+    device: torch.device | str,
+) -> Any:
+    """Build and cache a `flex_attention` `BlockMask` for vectorized BD3-LM on CUDA."""
+    if not HAS_FLEX_ATTENTION or create_block_mask is None:
+        return None
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return None
+    key = (seq_len, block_size, str(dev))
+    cached = _BD3_FLEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    L = seq_len
+    B_sz = block_size
+
+    def bd3_mask_mod(
+        b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
+    ) -> torch.Tensor:
+        q_is_clean = q_idx >= L
+        k_is_clean = kv_idx >= L
+        q_block = torch.where(q_is_clean, q_idx - L, q_idx) // B_sz
+        k_block = torch.where(k_is_clean, kv_idx - L, kv_idx) // B_sz
+
+        noisy_to_noisy = (~q_is_clean) & (~k_is_clean) & (q_block == k_block)
+        noisy_to_clean = (~q_is_clean) & k_is_clean & (k_block < q_block)
+        clean_to_clean = q_is_clean & k_is_clean & (k_block <= q_block)
+        return noisy_to_noisy | noisy_to_clean | clean_to_clean
+
+    block_mask = create_block_mask(
+        bd3_mask_mod, B=None, H=None, Q_LEN=2 * L, KV_LEN=2 * L, device=dev
+    )
+    _BD3_FLEX_CACHE[key] = block_mask
+    return block_mask
+
+
+def run_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: torch.Tensor | None = None,
+    flex_block_mask: Any = None,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """Run bidirectional/BD3-LM attention via FlexAttention (when enabled on CUDA) or SDPA.
+
+    Inputs `q`, `k`, `v` have shape `(B, H, T, D)`. Returns `(B, H, T, D)`.
+    """
+    if flex_block_mask is not None and HAS_FLEX_ATTENTION and flex_attention is not None and q.is_cuda:
+        return flex_attention(q, k, v, block_mask=flex_block_mask, scale=scale)
+    return F.scaled_dot_product_attention(
+        q, k, v, attn_mask=attn_mask, is_causal=False, scale=scale
+    )
+
+# ==================== diffusion_nanogpt/data.py ====================
+"""FineWeb10B token shard loading, document boundary IDs, and track dataloaders."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Iterator
+
+import torch
+import torch.distributed as dist
+
+EOT_ID = 50256
+TRACK3_MAX_TOKENS = 20_000_000
+FINEWEB_MAGIC = 20240520
+FINEWEB_VERSION = 1
+HEADER_INT32_COUNT = 256
+
+
+def _get_dist_info(
+    rank: int | None = None, world_size: int | None = None
+) -> tuple[int, int]:
+    """Resolve (rank, world_size) cleanly whether torch.distributed is active or not."""
+    if rank is not None and world_size is not None:
+        return rank, world_size
+    if dist.is_available() and dist.is_initialized():
+        return (
+            dist.get_rank() if rank is None else rank,
+            dist.get_world_size() if world_size is None else world_size,
+        )
+    return (0 if rank is None else rank), (1 if world_size is None else world_size)
+
+
+def _glob_files(filename_pattern: str | Path) -> list[Path]:
+    """Resolve both relative and absolute glob patterns into sorted file paths."""
+    pattern_str = str(filename_pattern)
+    p = Path(pattern_str)
+    if p.is_absolute():
+        return sorted(p.parent.glob(p.name))
+    return sorted(Path.cwd().glob(pattern_str))
+
+
+def load_data_shard(path: Path | str) -> torch.Tensor:
+    """Load a FineWeb10B binary `.bin` shard as a 1D `torch.uint16` tensor.
+
+    Validates the 256-int32 header (`magic == 20240520`, `version == 1`) and
+    verifies the byte length matches `2 * num_tokens`.
+    """
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Data shard not found: {file_path}")
+
+    header = torch.from_file(
+        str(file_path), shared=False, size=HEADER_INT32_COUNT, dtype=torch.int32
+    )
+    magic = int(header[0].item())
+    version = int(header[1].item())
+    num_tokens = int(header[2].item())
+    if magic != FINEWEB_MAGIC:
+        raise ValueError(
+            f"Magic number mismatch in {file_path}: expected {FINEWEB_MAGIC}, got {magic}"
+        )
+    if version != FINEWEB_VERSION:
+        raise ValueError(
+            f"Unsupported shard version in {file_path}: expected {FINEWEB_VERSION}, got {version}"
+        )
+    if num_tokens <= 0:
+        raise ValueError(f"Invalid num_tokens={num_tokens} in {file_path}")
+
+    pin = torch.cuda.is_available()
+    tokens = torch.empty(num_tokens, dtype=torch.uint16, pin_memory=pin)
+    with file_path.open("rb", buffering=0) as f:
+        f.seek(HEADER_INT32_COUNT * 4)
+        nbytes = f.readinto(tokens.numpy())
+    if nbytes != 2 * num_tokens:
+        raise ValueError(
+            f"Token byte count mismatch in {file_path}: expected {2 * num_tokens}, read {nbytes}"
+        )
+    return tokens
+
+
+def compute_doc_ids(tokens: torch.Tensor, eot_id: int = EOT_ID) -> torch.Tensor:
+    """Compute monotonic per-sequence document IDs from `<|endoftext|>` boundaries.
+
+    FineWeb10B shards delimit documents with `EOT_ID = 50256` at each document
+    boundary. Each occurrence of `eot_id` increments the document counter along
+    the sequence dimension (`dim=-1`), so two tokens belong to the same document
+    iff they share the same document ID.
+    """
+    return (tokens == eot_id).to(dtype=torch.int32).cumsum(dim=-1)
+
+
+class DistributedTokenStream:
+    """Streaming FineWeb token loader for Track 1 (Block) and Track 2 (MDLM).
+
+    Works identically with 1..N DDP ranks and when `torch.distributed` is not
+    initialized. Each call to `next(stream)` returns a `(local_batch_size, seq_len)`
+    `int64` tensor placed on `device`, where `local_batch_size = batch_size // world_size`.
+    """
+
+    def __init__(
+        self,
+        filename_pattern: str | Path,
+        batch_size: int,
+        seq_len: int = 1024,
+        device: torch.device | str = "cpu",
+        rank: int | None = None,
+        world_size: int | None = None,
+        loop: bool = True,
+    ) -> None:
+        self.files = _glob_files(filename_pattern)
+        if not self.files:
+            raise FileNotFoundError(
+                f"No data shards matched pattern: {filename_pattern}"
+            )
+        self.rank, self.world_size = _get_dist_info(rank, world_size)
+        if batch_size <= 0 or batch_size % self.world_size != 0:
+            raise ValueError(
+                f"Global batch_size ({batch_size}) must be positive and divisible "
+                f"by world_size ({self.world_size})"
+            )
+        self.global_batch_size = batch_size
+        self.local_batch_size = batch_size // self.world_size
+        self.seq_len = seq_len
+        self.device = torch.device(device)
+        self.loop = loop
+
+        self.global_tokens_per_step = self.global_batch_size * self.seq_len
+        self.local_tokens_per_step = self.local_batch_size * self.seq_len
+
+        self._file_idx = 0
+        self._tokens = load_data_shard(self.files[self._file_idx])
+        self._pos = 0
+        self.total_tokens_served = 0
+
+    def reset(self) -> None:
+        """Reset stream back to the start of the first shard."""
+        self._file_idx = 0
+        self._tokens = load_data_shard(self.files[self._file_idx])
+        self._pos = 0
+        self.total_tokens_served = 0
+
+    def _advance_shard(self) -> None:
+        self._file_idx += 1
+        if self._file_idx >= len(self.files):
+            if not self.loop:
+                raise StopIteration("Exhausted all data shards")
+            self._file_idx = 0
+        self._tokens = load_data_shard(self.files[self._file_idx])
+        self._pos = 0
+
+    def __iter__(self) -> Iterator[torch.Tensor]:
+        return self
+
+    def __next__(self) -> torch.Tensor:
+        if self._pos + self.global_tokens_per_step > len(self._tokens):
+            self._advance_shard()
+            if self.global_tokens_per_step > len(self._tokens):
+                raise ValueError(
+                    f"Shard {self.files[self._file_idx]} has {len(self._tokens)} tokens, "
+                    f"fewer than global_tokens_per_step={self.global_tokens_per_step}"
+                )
+
+        start = self._pos + self.rank * self.local_tokens_per_step
+        end = start + self.local_tokens_per_step
+        buf = self._tokens[start:end]
+        self._pos += self.global_tokens_per_step
+        self.total_tokens_served += self.global_tokens_per_step
+
+        non_blocking = self.device.type == "cuda"
+        return (
+            buf.to(device=self.device, dtype=torch.long, non_blocking=non_blocking)
+            .view(self.local_batch_size, self.seq_len)
+        )
+
+
+class DataConstrainedTokenStream:
+    """Track 3 dataloader strictly capped to the first `<= 20,000,000` tokens.
+
+    Loads ONLY `tokens[:max_unique_tokens]` from `fineweb_train_000001.bin` (never
+    retaining or indexing beyond token index `max_unique_tokens - 1`), and iterates
+    over deterministic shuffled multi-epoch views of those fixed unique tokens.
+    """
+
+    def __init__(
+        self,
+        shard_path: str | Path,
+        batch_size: int,
+        seq_len: int = 1024,
+        max_unique_tokens: int = TRACK3_MAX_TOKENS,
+        device: torch.device | str = "cpu",
+        seed: int = 1337,
+        rank: int | None = None,
+        world_size: int | None = None,
+        random_epoch_offset: bool = True,
+    ) -> None:
+        if max_unique_tokens <= 0 or max_unique_tokens > TRACK3_MAX_TOKENS:
+            raise ValueError(
+                f"Track 3 max_unique_tokens must be in (0, {TRACK3_MAX_TOKENS}], "
+                f"got {max_unique_tokens}"
+            )
+        self.rank, self.world_size = _get_dist_info(rank, world_size)
+        if batch_size <= 0 or batch_size % self.world_size != 0:
+            raise ValueError(
+                f"Global batch_size ({batch_size}) must be positive and divisible "
+                f"by world_size ({self.world_size})"
+            )
+
+        self.shard_path = Path(shard_path)
+        self.global_batch_size = batch_size
+        self.local_batch_size = batch_size // self.world_size
+        self.seq_len = seq_len
+        self.max_unique_tokens = max_unique_tokens
+        self.device = torch.device(device)
+        self.seed = seed
+        self.random_epoch_offset = random_epoch_offset
+
+        # Strictly slice and discard all tokens beyond `max_unique_tokens`.
+        # Store as int32 (80 MB for 20M tokens) so fancy CPU indexing works across PyTorch builds.
+        full_tokens = load_data_shard(self.shard_path)
+        if len(full_tokens) < max_unique_tokens:
+            raise ValueError(
+                f"Shard {self.shard_path} only has {len(full_tokens)} tokens, "
+                f"fewer than requested max_unique_tokens={max_unique_tokens}"
+            )
+        self._tokens = full_tokens[:max_unique_tokens].to(dtype=torch.int32)
+        del full_tokens
+        assert len(self._tokens) <= TRACK3_MAX_TOKENS
+        self.unique_tokens = len(self._tokens)
+
+        self.epoch = 0
+        self.total_tokens_served = 0
+        self._cursor = 0
+        self._epoch_seqs: torch.Tensor
+        self._perm: torch.Tensor
+        self._start_new_epoch(epoch_idx=0)
+
+    def _start_new_epoch(self, epoch_idx: int) -> None:
+        """Deterministically partition and shuffle sequences strictly inside `self._tokens`."""
+        g = torch.Generator(device="cpu")
+        g.manual_seed(self.seed + epoch_idx * 1_000_003)
+
+        if self.random_epoch_offset and self.unique_tokens >= 2 * self.seq_len:
+            offset = int(torch.randint(0, self.seq_len, (1,), generator=g).item())
+        else:
+            offset = 0
+
+        usable = ((self.unique_tokens - offset) // self.seq_len) * self.seq_len
+        num_seqs = usable // self.seq_len
+        if num_seqs < self.global_batch_size:
+            raise ValueError(
+                f"Not enough sequences ({num_seqs}) for global batch_size={self.global_batch_size}"
+            )
+        # Keep a clean integer number of global batches per epoch.
+        num_full_batches = num_seqs // self.global_batch_size
+        usable_seqs = num_full_batches * self.global_batch_size
+        self._epoch_seqs = self._tokens[offset : offset + usable_seqs * self.seq_len].view(
+            usable_seqs, self.seq_len
+        )
+        self._perm = torch.randperm(usable_seqs, generator=g)
+        self._cursor = 0
+
+    @property
+    def epochs_seen(self) -> float:
+        """Exact fractional epochs seen across the unique token budget."""
+        return self.total_tokens_served / float(self.unique_tokens)
+
+    def reset(self) -> None:
+        """Reset multi-epoch stream to epoch 0."""
+        self.epoch = 0
+        self.total_tokens_served = 0
+        self._start_new_epoch(epoch_idx=0)
+
+    def __iter__(self) -> Iterator[torch.Tensor]:
+        return self
+
+    def __next__(self) -> torch.Tensor:
+        if self._cursor + self.global_batch_size > len(self._perm):
+            self.epoch += 1
+            self._start_new_epoch(epoch_idx=self.epoch)
+
+        start = self._cursor + self.rank * self.local_batch_size
+        end = start + self.local_batch_size
+        seq_indices = self._perm[start:end]
+        batch = self._epoch_seqs[seq_indices]
+
+        self._cursor += self.global_batch_size
+        self.total_tokens_served += self.global_batch_size * self.seq_len
+
+        non_blocking = self.device.type == "cuda"
+        return batch.to(device=self.device, dtype=torch.long, non_blocking=non_blocking)
+
+# ==================== diffusion_nanogpt/model.py ====================
+"""Modernized Diffusion-NanoGPT Transformer supporting MDLM and Block Diffusion."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from .attention import (
+    build_mdlm_attn_mask,
+    build_mdlm_flex_block_mask,
+    get_block_diffusion_flex_block_mask,
+    get_block_diffusion_mask,
+    run_attention,
+)
+
+REAL_VOCAB_SIZE = 50257
+MASK_ID = 50257
+PADDED_VOCAB_SIZE = 50304
+EVAL_EPS = 1e-3
+
+
+@dataclass
+class DiffusionConfig:
+    """Configuration for `DiffusionGPT` (default matches GPT-2 Small / modded-nanogpt)."""
+
+    vocab_size: int = PADDED_VOCAB_SIZE
+    real_vocab_size: int = REAL_VOCAB_SIZE
+    mask_id: int = MASK_ID
+    num_layers: int = 12
+    model_dim: int = 768
+    num_heads: int = 6
+    head_dim: int = 128
+    logit_softcap: float = 15.0
+    use_unet_skips: bool = True
+    use_value_embeds: bool = True
+    use_time_cond: bool = False
+    use_flex_attention: bool = False
+    attn_scale: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.num_heads * self.head_dim != self.model_dim:
+            raise ValueError(
+                f"num_heads ({self.num_heads}) * head_dim ({self.head_dim}) "
+                f"must equal model_dim ({self.model_dim})"
+            )
+        if self.head_dim % 4 != 0:
+            raise ValueError(f"head_dim ({self.head_dim}) must be divisible by 4 for half-truncated RoPE")
+        if self.vocab_size < self.real_vocab_size:
+            raise ValueError(
+                f"vocab_size ({self.vocab_size}) must be >= real_vocab_size ({self.real_vocab_size})"
+            )
+        if not (0 <= self.mask_id < self.vocab_size):
+            raise ValueError(f"mask_id ({self.mask_id}) must be in [0, {self.vocab_size})")
+
+
+class RMSNorm(nn.Module):
+    """RMSNorm with learnable per-channel gains."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.gains = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return F.rms_norm(x, (x.size(-1),), weight=self.gains.type_as(x))
+
+
+class CastLinear(nn.Linear):
+    """Bias-free linear layer that casts weights to the input activation dtype."""
+
+    def __init__(self, in_features: int, out_features: int, bias: bool = False) -> None:
+        super().__init__(in_features, out_features, bias=bias)
+
+    def forward(self, x: Tensor) -> Tensor:
+        bias = self.bias.type_as(x) if self.bias is not None else None
+        return F.linear(x, self.weight.type_as(x), bias)
+
+
+class Rotary(nn.Module):
+    """Half-truncated RoPE supporting explicit position indices.
+
+    Accepting explicit `positions` is essential for vectorized BD3-LM Block Diffusion:
+    concatenated `[x_noisy, x_clean]` of length `2L` uses shared positions
+    `[0, 1, ..., L-1, 0, 1, ..., L-1]` so token `j` in `x_clean` has the exact same
+    rotary embedding as token `j` in `x_noisy`.
+    """
+
+    def __init__(self, dim: int, base: float = 1024.0) -> None:
+        super().__init__()
+        half_rot = dim // 4
+        angular_freq = (1.0 / base) ** torch.linspace(0.0, 1.0, steps=half_rot, dtype=torch.float32)
+        self.register_buffer(
+            "angular_freq",
+            torch.cat([angular_freq, angular_freq.new_zeros(half_rot)]),
+            persistent=False,
+        )
+
+    def forward(self, x_bthd: Tensor, positions: Tensor | None = None) -> Tensor:
+        seq_len = x_bthd.size(1)
+        if positions is None:
+            pos = torch.arange(seq_len, dtype=torch.float32, device=x_bthd.device)
+            theta = torch.outer(pos, self.angular_freq)[None, :, None, :]
+        else:
+            pos = positions.to(dtype=torch.float32, device=x_bthd.device)
+            if pos.ndim == 1:
+                theta = torch.outer(pos, self.angular_freq)[None, :, None, :]
+            elif pos.ndim == 2:
+                theta = (pos[:, :, None] * self.angular_freq[None, None, :])[:, :, None, :]
+            else:
+                raise ValueError(f"Expected 1D or 2D positions, got shape {tuple(pos.shape)}")
+
+        cos, sin = theta.cos(), theta.sin()
+        x1, x2 = x_bthd.to(dtype=torch.float32).chunk(2, dim=-1)
+        y1 = x1 * cos + x2 * sin
+        y2 = x1 * (-sin) + x2 * cos
+        return torch.cat((y1, y2), dim=-1).type_as(x_bthd)
+
+
+class SinusoidalTimeEmbed(nn.Module):
+    """Optional per-token continuous-time conditioning MLP (zero cross-token mixing)."""
+
+    def __init__(self, dim: int, freq_dim: int = 128) -> None:
+        super().__init__()
+        self.freq_dim = freq_dim
+        self.fc1 = CastLinear(freq_dim, dim, bias=True)
+        self.fc2 = CastLinear(dim, dim, bias=True)
+        half = freq_dim // 2
+        freqs = torch.exp(
+            -math.log(10000.0) * torch.arange(half, dtype=torch.float32) / max(half - 1, 1)
+        )
+        self.register_buffer("freqs", freqs, persistent=False)
+
+    def forward(self, t_bt: Tensor) -> Tensor:
+        args = t_bt.to(dtype=torch.float32)[..., None] * self.freqs
+        emb = torch.cat([args.sin(), args.cos()], dim=-1)
+        return self.fc2(F.silu(self.fc1(emb)))
+
+
+class DiffusionAttention(nn.Module):
+    """Multi-head self-attention with QK-Norm, half-truncated RoPE, and optional value embeds."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        head_dim: int,
+        has_ve: bool = False,
+        attn_scale: float | None = None,
+    ) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+        self.hdim = num_heads * head_dim
+        self.attn_scale = attn_scale if attn_scale is not None else (0.12 if head_dim == 128 else head_dim**-0.5)
+
+        self.qkv = CastLinear(dim, 3 * self.hdim, bias=False)
+        self.proj = CastLinear(self.hdim, dim, bias=False)
+        self.rotary = Rotary(head_dim)
+        self.has_ve = has_ve
+        if has_ve:
+            self.ve_lamb = nn.Parameter(torch.tensor(0.5))
+
+    def forward(
+        self,
+        x: Tensor,
+        positions: Tensor | None = None,
+        attn_mask: Tensor | None = None,
+        flex_block_mask: Any = None,
+        ve: Tensor | None = None,
+    ) -> Tensor:
+        bsz, seq_len, _ = x.shape
+        q, k, v = self.qkv(x).view(bsz, seq_len, 3, self.num_heads, self.head_dim).unbind(dim=2)
+
+        if self.has_ve and ve is not None:
+            lam = self.ve_lamb.type_as(v)
+            v = (1.0 - lam) * v + lam * ve.view(bsz, seq_len, self.num_heads, self.head_dim).type_as(v)
+
+        q = F.rms_norm(q, (q.size(-1),))
+        k = F.rms_norm(k, (k.size(-1),))
+        q = self.rotary(q, positions=positions)
+        k = self.rotary(k, positions=positions)
+
+        y = run_attention(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            attn_mask=attn_mask,
+            flex_block_mask=flex_block_mask,
+            scale=self.attn_scale,
+        ).transpose(1, 2)
+        y = y.contiguous().view(bsz, seq_len, self.hdim)
+        return self.proj(y)
+
+
+class ReLUSquaredMLP(nn.Module):
+    """Feed-forward block with ReLU^2 activation and zero-initialized output projection."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        hdim = 4 * dim
+        self.fc = CastLinear(dim, hdim, bias=False)
+        self.proj = CastLinear(hdim, dim, bias=False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.proj(self.fc(x).relu().square())
+
+
+class DiffusionBlock(nn.Module):
+    """Pre-RMSNorm Transformer block for bidirectional or block-diffusion attention."""
+
+    def __init__(self, config: DiffusionConfig, has_ve: bool = False) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(config.model_dim)
+        self.attn = DiffusionAttention(
+            dim=config.model_dim,
+            num_heads=config.num_heads,
+            head_dim=config.head_dim,
+            has_ve=has_ve,
+            attn_scale=config.attn_scale,
+        )
+        self.norm2 = RMSNorm(config.model_dim)
+        self.mlp = ReLUSquaredMLP(config.model_dim)
+
+    def forward(
+        self,
+        x: Tensor,
+        positions: Tensor | None = None,
+        attn_mask: Tensor | None = None,
+        flex_block_mask: Any = None,
+        ve: Tensor | None = None,
+    ) -> Tensor:
+        x = x + self.attn(
+            self.norm1(x),
+            positions=positions,
+            attn_mask=attn_mask,
+            flex_block_mask=flex_block_mask,
+            ve=ve,
+        )
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+def _softcap_weighted_ce(
+    logits: Tensor,
+    targets: Tensor,
+    inv_t: Tensor,
+    cap: float,
+    real_vocab_size: int,
+    total_tokens: float,
+) -> Tensor:
+    logits_real = logits[:, :real_vocab_size].float()
+    if cap > 0:
+        logits_real = cap * logits_real * (logits_real.square() + cap * cap).rsqrt()
+    ce = F.cross_entropy(logits_real, targets, reduction="none")
+    return (ce * inv_t).sum() / total_tokens
+
+
+_COMPILED_SOFTCAP_CE = None
+
+
+def _get_softcap_ce(device: torch.device):
+    global _COMPILED_SOFTCAP_CE
+    if device.type != "cuda":
+        return _softcap_weighted_ce
+    if _COMPILED_SOFTCAP_CE is None:
+        _COMPILED_SOFTCAP_CE = torch.compile(_softcap_weighted_ce, dynamic=True)
+    return _COMPILED_SOFTCAP_CE
+
+
+class DiffusionGPT(nn.Module):
+    """Modernized modded-nanogpt backbone for MDLM (Tracks 2 & 3) and Block Diffusion (Track 1)."""
+
+    def __init__(self, config: DiffusionConfig | None = None) -> None:
+        super().__init__()
+        self.config = config or DiffusionConfig()
+        c = self.config
+
+        self.embed = nn.Embedding(c.vocab_size, c.model_dim)
+        self.norm_in = RMSNorm(c.model_dim)
+
+        # Shared value embeddings on the first k and last k layers (symmetric like modded-nanogpt).
+        self.num_ve = min(3, c.num_layers // 2) if (c.use_value_embeds and c.num_layers >= 2) else 0
+        self.value_embeds = nn.ModuleList(
+            [nn.Embedding(c.vocab_size, c.model_dim) for _ in range(self.num_ve)]
+        )
+        self._layer_ve_idx: list[int | None] = []
+        for i in range(c.num_layers):
+            if i < self.num_ve:
+                self._layer_ve_idx.append(i)
+            elif i >= c.num_layers - self.num_ve:
+                self._layer_ve_idx.append(c.num_layers - 1 - i)
+            else:
+                self._layer_ve_idx.append(None)
+
+        self.blocks = nn.ModuleList(
+            [DiffusionBlock(c, has_ve=(self._layer_ve_idx[i] is not None)) for i in range(c.num_layers)]
+        )
+
+        # Symmetric U-Net skip connections: encoder layer i -> decoder layer (num_layers - 1 - i).
+        self.num_unet_skips = (c.num_layers // 2) if (c.use_unet_skips and c.num_layers >= 2) else 0
+        if self.num_unet_skips > 0:
+            self.skip_weights = nn.Parameter(torch.ones(self.num_unet_skips))
+        else:
+            self.register_parameter("skip_weights", None)
+
+        self.time_embed = SinusoidalTimeEmbed(c.model_dim) if c.use_time_cond else None
+        self.norm_out = RMSNorm(c.model_dim)
+        self.lm_head = CastLinear(c.model_dim, c.vocab_size, bias=False)
+        self._compiled_backbone: Any = None
+
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """Initialize weights with zero-init residual/output projections (modded-nanogpt style)."""
+        hidden_std = (0.33 / self.config.model_dim) ** 0.5
+        for name, p in self.named_parameters():
+            with torch.no_grad():
+                if name == "lm_head.weight" or name.endswith("proj.weight"):
+                    p.zero_()
+                elif name == "embed.weight":
+                    p.normal_(mean=0.0, std=1.0)
+                elif name.startswith("value_embeds."):
+                    p.normal_(mean=0.0, std=0.5)
+                elif name == "time_embed.fc2.weight" or name.endswith(".bias"):
+                    p.zero_()
+                elif name.endswith(".gains") or name == "skip_weights":
+                    p.fill_(1.0)
+                elif name.endswith(".ve_lamb"):
+                    p.fill_(0.5)
+                elif name.endswith(".weight"):
+                    p.normal_(mean=0.0, std=hidden_std)
+                else:
+                    raise RuntimeError(f"Unhandled parameter in reset_parameters: {name}")
+
+    def _softcap_logits(self, logits: Tensor) -> Tensor:
+        logits_fp32 = logits.float()
+        cap = self.config.logit_softcap
+        if cap > 0:
+            return cap * logits_fp32 * (logits_fp32.square() + cap * cap).rsqrt()
+        return logits_fp32
+
+    def _project_logits(self, hidden: Tensor) -> Tensor:
+        return self._softcap_logits(self.lm_head(hidden))
+
+    def _forward_backbone(
+        self,
+        input_ids: Tensor,
+        positions: Tensor | None = None,
+        attn_mask: Tensor | None = None,
+        flex_block_mask: Any = None,
+        t_per_token: Tensor | None = None,
+    ) -> Tensor:
+        x = self.embed(input_ids)
+        if x.is_cuda and torch.cuda.is_bf16_supported():
+            x = x.bfloat16()
+        x = self.norm_in(x)
+
+        if self.time_embed is not None and t_per_token is not None:
+            x = x + self.time_embed(t_per_token).type_as(x)
+
+        ve_tensors = [ve(input_ids) for ve in self.value_embeds]
+
+        skips: list[Tensor] = []
+        n_layers = len(self.blocks)
+        n_skips = self.num_unet_skips
+        decoder_start = n_layers - n_skips
+
+        for i, block in enumerate(self.blocks):
+            if n_skips > 0 and i >= decoder_start:
+                skip = skips.pop()
+                skip_w = self.skip_weights[i - decoder_start].type_as(x)
+                x = x + skip_w * skip
+
+            ve_idx = self._layer_ve_idx[i]
+            ve = ve_tensors[ve_idx] if ve_idx is not None else None
+            x = block(
+                x,
+                positions=positions,
+                attn_mask=attn_mask,
+                flex_block_mask=flex_block_mask,
+                ve=ve,
+            )
+
+            if n_skips > 0 and i < n_skips:
+                skips.append(x)
+
+        return self.norm_out(x)
+
+    def _use_compiled_backbone(self, seq_len: int, device: torch.device) -> bool:
+        return (
+            self._compiled_backbone is not None
+            and device.type == "cuda"
+            and seq_len >= 256
+        )
+
+    def _run_backbone(
+        self,
+        input_ids: Tensor,
+        positions: Tensor | None = None,
+        attn_mask: Tensor | None = None,
+        flex_block_mask: Any = None,
+        t_per_token: Tensor | None = None,
+    ) -> Tensor:
+        if self._use_compiled_backbone(input_ids.size(1), input_ids.device):
+            return self._compiled_backbone(
+                input_ids,
+                positions=positions,
+                attn_mask=attn_mask,
+                flex_block_mask=flex_block_mask,
+                t_per_token=t_per_token,
+            )
+        return self._forward_backbone(
+            input_ids,
+            positions=positions,
+            attn_mask=attn_mask,
+            flex_block_mask=flex_block_mask,
+            t_per_token=t_per_token,
+        )
+
+    def _masked_nelbo_loss(
+        self,
+        hidden: Tensor,
+        x_0: Tensor,
+        mask: Tensor,
+        t_per_token: Tensor,
+    ) -> Tensor:
+        """Gather masked hidden states BEFORE `lm_head` and compute exact 1/t NELBO."""
+        flat_mask = mask.reshape(-1)
+        flat_hidden = hidden.reshape(-1, hidden.size(-1))
+
+        masked_h = flat_hidden[flat_mask]
+        masked_targets = x_0.reshape(-1)[flat_mask].long()
+        inv_t = (1.0 / t_per_token.reshape(-1)[flat_mask]).float()
+
+        logits = self.lm_head(masked_h)
+        loss_fn = _get_softcap_ce(masked_h.device)
+        return loss_fn(
+            logits,
+            masked_targets,
+            inv_t,
+            self.config.logit_softcap,
+            self.config.real_vocab_size,
+            float(x_0.numel()),
+        )
+
+    def forward_mdlm_train(
+        self,
+        x_0: Tensor,
+        doc_ids: Tensor | None = None,
+        eps: float = EVAL_EPS,
+    ) -> Tensor:
+        """Training forward pass for Full Bidirectional MDLM (Tracks 2 & 3).
+
+        Uses batch-stratified `t ~ Uniform(eps, 1)`, masks tokens with `MASK_ID`,
+        gathers hidden states strictly at masked positions before `lm_head`, and
+        returns the exact `1/t`-weighted masked cross-entropy normalized by `x_0.numel()`.
+        """
+        bsz, seq_len = x_0.shape
+        device = x_0.device
+
+        # Stratified continuous t across the batch to reduce gradient variance.
+        perm = torch.randperm(bsz, device=device)
+        u = (perm.to(dtype=torch.float32) + torch.rand(bsz, device=device)) / float(bsz)
+        t = eps + (1.0 - eps) * u  # (B,)
+        t_per_token = t[:, None].expand(bsz, seq_len)
+
+        mask = torch.rand((bsz, seq_len), device=device) < t_per_token
+        x_noisy = torch.where(mask, self.config.mask_id, x_0)
+
+        flex_mask = None
+        attn_mask = None
+        if doc_ids is not None:
+            use_flex = (
+                self.config.use_flex_attention
+                and device.type == "cuda"
+                and (self._compiled_backbone is None or self._use_compiled_backbone(seq_len, device))
+            )
+            if use_flex:
+                flex_mask = build_mdlm_flex_block_mask(doc_ids, seq_len, device)
+            if flex_mask is None:
+                attn_mask = build_mdlm_attn_mask(doc_ids, seq_len, device)
+
+        hidden = self._run_backbone(
+            x_noisy,
+            positions=None,
+            attn_mask=attn_mask,
+            flex_block_mask=flex_mask,
+            t_per_token=t_per_token,
+        )
+        return self._masked_nelbo_loss(hidden, x_0, mask, t_per_token)
+
+    def forward_block_train(
+        self,
+        x_0: Tensor,
+        block_size: int = 16,
+        eps: float = EVAL_EPS,
+    ) -> Tensor:
+        """Training forward pass for vectorized BD3-LM Block Diffusion (Track 1).
+
+        Concatenates `[x_noisy, x_clean]` with shared RoPE positions `0..L-1` and the
+        exact BD3-LM mask, slices noisy hidden states `h[:, :L]`, gathers masked
+        positions before `lm_head`, and returns exact `1/t_b`-weighted NELBO.
+        """
+        bsz, seq_len = x_0.shape
+        if seq_len % block_size != 0:
+            raise ValueError(f"seq_len ({seq_len}) must be divisible by block_size ({block_size})")
+        device = x_0.device
+        num_blocks = seq_len // block_size
+        total_blocks = bsz * num_blocks
+
+        # Stratified continuous t_b across all (B, num_blocks), randomly permuted across positions.
+        perm = torch.randperm(total_blocks, device=device)
+        u = (perm.to(dtype=torch.float32) + torch.rand(total_blocks, device=device)) / float(total_blocks)
+        t_blocks = (eps + (1.0 - eps) * u).view(bsz, num_blocks)
+        t_per_token = t_blocks.repeat_interleave(block_size, dim=1)  # (B, L)
+
+        mask = torch.rand((bsz, seq_len), device=device) < t_per_token
+        x_noisy = torch.where(mask, self.config.mask_id, x_0)
+        x_both = torch.cat([x_noisy, x_0], dim=1)  # (B, 2L)
+
+        pos = torch.arange(seq_len, device=device)
+        positions = torch.cat([pos, pos], dim=0)  # [0..L-1, 0..L-1]
+
+        t_both = (
+            torch.cat([t_per_token, torch.zeros_like(t_per_token)], dim=1)
+            if self.time_embed is not None
+            else None
+        )
+
+        flex_mask = None
+        attn_mask = None
+        use_flex = (
+            self.config.use_flex_attention
+            and device.type == "cuda"
+            and (self._compiled_backbone is None or self._use_compiled_backbone(2 * seq_len, device))
+        )
+        if use_flex:
+            flex_mask = get_block_diffusion_flex_block_mask(seq_len, block_size, device)
+        if flex_mask is None:
+            attn_mask = get_block_diffusion_mask(seq_len, block_size, device)
+
+        hidden_both = self._run_backbone(
+            x_both,
+            positions=positions,
+            attn_mask=attn_mask,
+            flex_block_mask=flex_mask,
+            t_per_token=t_both,
+        )
+        hidden_noisy = hidden_both[:, :seq_len, :]
+        return self._masked_nelbo_loss(hidden_noisy, x_0, mask, t_per_token)
+
+    def forward_eval_mdlm(
+        self,
+        x_noisy: Tensor,
+        t: Tensor | None = None,
+    ) -> Tensor:
+        """Evaluation forward pass for Tracks 2 & 3 (`eval/harness.py` contract).
+
+        Receives ONLY `x_noisy` (and `t`); zero access to ground-truth `x_0`.
+        Returns full FP32 softcapped logits of shape `(B, L, PADDED_VOCAB_SIZE)`.
+        """
+        bsz, seq_len = x_noisy.shape
+        t_per_token = None
+        if self.time_embed is not None and t is not None:
+            t_tensor = t.to(device=x_noisy.device, dtype=torch.float32)
+            if t_tensor.ndim == 0:
+                t_per_token = t_tensor.expand(bsz, seq_len)
+            elif t_tensor.ndim == 1:
+                t_per_token = t_tensor[:, None].expand(bsz, seq_len)
+            else:
+                t_per_token = t_tensor
+
+        hidden = self._run_backbone(
+            x_noisy,
+            positions=None,
+            attn_mask=None,
+            flex_block_mask=None,
+            t_per_token=t_per_token,
+        )
+        return self._project_logits(hidden)
+
+    def forward_eval_block(
+        self,
+        x_noisy: Tensor,
+        x_clean: Tensor,
+        t_blocks: Tensor | None,
+        block_size: int,
+    ) -> Tensor:
+        """Evaluation forward pass for Track 1 Block Diffusion (`eval/harness.py` contract).
+
+        Runs vectorized `[x_noisy, x_clean]` under the exact BD3-LM mask with shared
+        RoPE positions `0..L-1` and returns noisy-stream logits `(B, L, PADDED_VOCAB_SIZE)`.
+        Mathematically guaranteed 0.0 leakage from `x_clean[blocks >= b]` and `x_noisy[blocks != b]`.
+        """
+        if x_noisy.shape != x_clean.shape:
+            raise ValueError(
+                f"x_noisy shape {tuple(x_noisy.shape)} must match x_clean shape {tuple(x_clean.shape)}"
+            )
+        bsz, seq_len = x_noisy.shape
+        if seq_len % block_size != 0:
+            raise ValueError(f"seq_len ({seq_len}) must be divisible by block_size ({block_size})")
+        device = x_noisy.device
+
+        x_both = torch.cat([x_noisy, x_clean], dim=1)
+        pos = torch.arange(seq_len, device=device)
+        positions = torch.cat([pos, pos], dim=0)
+
+        t_both = None
+        if self.time_embed is not None and t_blocks is not None:
+            t_tok = t_blocks.to(device=device, dtype=torch.float32).repeat_interleave(block_size, dim=1)
+            t_both = torch.cat([t_tok, torch.zeros_like(t_tok)], dim=1)
+
+        flex_mask = None
+        attn_mask = None
+        use_flex = (
+            self.config.use_flex_attention
+            and device.type == "cuda"
+            and (self._compiled_backbone is None or self._use_compiled_backbone(2 * seq_len, device))
+        )
+        if use_flex:
+            flex_mask = get_block_diffusion_flex_block_mask(seq_len, block_size, device)
+        if flex_mask is None:
+            attn_mask = get_block_diffusion_mask(seq_len, block_size, device)
+
+        hidden_both = self._run_backbone(
+            x_both,
+            positions=positions,
+            attn_mask=attn_mask,
+            flex_block_mask=flex_mask,
+            t_per_token=t_both,
+        )
+        hidden_noisy = hidden_both[:, :seq_len, :]
+        return self._project_logits(hidden_noisy)
+
+# ==================== diffusion_nanogpt/optimizer.py ====================
+"""Muon (orthogonalized momentum) and AdamW optimizer setup for Diffusion-NanoGPT."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Iterable
+
+import torch
+import torch.distributed as dist
+from torch import Tensor, nn
+from torch.optim import AdamW, Optimizer
+
+# Standard 5-step quintic Newton-Schulz coefficients (modded-nanogpt).
+_NS5_COEFFS = ((3.4445, -4.7750, 2.0315),) * 5
+
+# Polar Express 5-step optimal polynomial schedule (faster spectral convergence).
+_POLAR_EXPRESS_COEFFS = (
+    (8.28721201814563, -23.595886519098837, 17.300387312530933),
+    (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+    (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+    (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+    (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+)
+
+
+def zeropower_via_newtonschulz5(
+    G: Tensor,
+    steps: int = 5,
+    polar_express: bool = False,
+) -> Tensor:
+    """Compute approximate orthogonal polar factor of 2D+ tensor `G` via Newton-Schulz."""
+    if G.ndim < 2:
+        raise ValueError(f"Expected tensor with ndim >= 2, got shape {tuple(G.shape)}")
+
+    compute_dtype = torch.bfloat16 if G.is_cuda else torch.float32
+    X = G.to(dtype=compute_dtype)
+    transposed = G.size(-2) > G.size(-1)
+    if transposed:
+        X = X.mT
+
+    # Normalize spectral norm to <= 1.
+    norm = X.norm(dim=(-2, -1), keepdim=True)
+    if polar_express:
+        X = X / (norm * 1.02 + 1e-6)
+        coeffs = _POLAR_EXPRESS_COEFFS[:steps]
+    else:
+        X = X / (norm + 1e-7)
+        coeffs = _NS5_COEFFS[:steps]
+
+    for a, b, c in coeffs:
+        A = X @ X.mT
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
+
+    if transposed:
+        X = X.mT
+    return X.to(dtype=G.dtype)
+
+
+def _muon_compute_update(
+    grad: Tensor,
+    momentum_buf: Tensor,
+    momentum: float = 0.95,
+    nesterov: bool = True,
+    ns_steps: int = 5,
+    polar_express: bool = False,
+) -> Tensor:
+    momentum_buf.lerp_(grad, 1.0 - momentum)
+    update = grad.lerp(momentum_buf, momentum) if nesterov else momentum_buf
+    update = zeropower_via_newtonschulz5(update, steps=ns_steps, polar_express=polar_express)
+    aspect_scale = max(1.0, grad.size(-2) / float(grad.size(-1))) ** 0.5
+    return update * aspect_scale
+
+
+_COMPILED_MUON_COMPUTE_UPDATE = None
+
+
+def _get_muon_compute_update(device: torch.device):
+    """Return a compiled `_muon_compute_update` on CUDA (lazily initialized) or eager on CPU."""
+    global _COMPILED_MUON_COMPUTE_UPDATE
+    if device.type != "cuda":
+        return _muon_compute_update
+    if _COMPILED_MUON_COMPUTE_UPDATE is None:
+        _COMPILED_MUON_COMPUTE_UPDATE = torch.compile(_muon_compute_update, dynamic=False)
+    return _COMPILED_MUON_COMPUTE_UPDATE
+
+
+class Muon(Optimizer):
+    """Momentum Orthogonalized by Newton-Schulz (Muon) optimizer.
+
+    Supports both distributed DDP parameter sharding (grouping by `(shape, dtype)`
+    for safe `dist.all_gather`) and single-GPU / CPU execution seamlessly.
+    """
+
+    def __init__(
+        self,
+        params: Iterable[nn.Parameter],
+        lr: float = 0.025,
+        weight_decay: float = 0.05,
+        momentum: float = 0.95,
+        nesterov: bool = True,
+        ns_steps: int = 5,
+        polar_express: bool = False,
+        cautious_wd: bool = True,
+    ) -> None:
+        param_list = list(params)
+        if not param_list:
+            raise ValueError("Muon received an empty parameter list")
+        for p in param_list:
+            if p.ndim < 2:
+                raise ValueError(f"Muon only supports >=2D parameters, got shape {tuple(p.shape)}")
+        defaults = dict(
+            lr=lr,
+            weight_decay=weight_decay,
+            momentum=momentum,
+            nesterov=nesterov,
+            ns_steps=ns_steps,
+            polar_express=polar_express,
+            cautious_wd=cautious_wd,
+        )
+        super().__init__(param_list, defaults)
+
+    def _apply_update(self, p: nn.Parameter, group: dict) -> None:
+        if p.grad is None:
+            return
+        state = self.state[p]
+        if "momentum_buffer" not in state:
+            state["momentum_buffer"] = torch.zeros_like(p)
+        compute_fn = _get_muon_compute_update(p.device)
+        update = compute_fn(
+            p.grad,
+            state["momentum_buffer"],
+            momentum=group["momentum"],
+            nesterov=group["nesterov"],
+            ns_steps=group["ns_steps"],
+            polar_express=group["polar_express"],
+        )
+        lr = group["lr"]
+        wd = group["weight_decay"]
+        if wd > 0.0:
+            if group["cautious_wd"]:
+                mask = (update * p >= 0).to(dtype=p.dtype)
+                p.add_(p * mask, alpha=-lr * wd)
+            else:
+                p.mul_(1.0 - lr * wd)
+        p.add_(update, alpha=-lr)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        use_dist = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        if not use_dist:
+            for group in self.param_groups:
+                for p in group["params"]:
+                    self._apply_update(p, group)
+            return loss
+
+        world_size = dist.get_world_size()
+        rank = dist.get_rank()
+
+        for group in self.param_groups:
+            # Group by (shape, dtype, device) so every `all_gather` bucket has identical tensor geometry.
+            buckets: dict[tuple[torch.Size, torch.dtype, torch.device], list[nn.Parameter]] = defaultdict(list)
+            for p in group["params"]:
+                buckets[(p.shape, p.dtype, p.device)].append(p)
+
+            for bucket_params in buckets.values():
+                rem = len(bucket_params) % world_size
+                pad_count = (world_size - rem) % world_size
+                padded: list[Tensor] = list(bucket_params) + [
+                    torch.empty_like(bucket_params[0]) for _ in range(pad_count)
+                ]
+                for base_i in range(0, len(padded), world_size):
+                    owner_idx = base_i + rank
+                    if owner_idx < len(bucket_params):
+                        self._apply_update(bucket_params[owner_idx], group)
+                    dist.all_gather(padded[base_i : base_i + world_size], padded[owner_idx])
+
+        return loss
+
+
+def build_optimizers(
+    model: nn.Module,
+    lr_embed: float = 0.6,
+    lr_head: float = 0.004,
+    lr_scalar: float = 0.015,
+    lr_muon: float = 0.025,
+    weight_decay_adamw: float = 0.001,
+    weight_decay_muon: float = 0.05,
+    momentum: float = 0.95,
+    polar_express: bool = False,
+    cautious_wd: bool = True,
+    betas: tuple[float, float] = (0.8, 0.95),
+    eps: float = 1e-10,
+) -> list[Optimizer]:
+    """Partition all parameters of `DiffusionGPT` into `[AdamW, Muon]`."""
+    embed_params: list[nn.Parameter] = []
+    head_params: list[nn.Parameter] = []
+    scalar_params: list[nn.Parameter] = []
+    muon_params: list[nn.Parameter] = []
+
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name == "embed.weight" or name.startswith("value_embeds."):
+            embed_params.append(p)
+        elif name == "lm_head.weight":
+            head_params.append(p)
+        elif name.startswith("blocks.") and p.ndim >= 2:
+            muon_params.append(p)
+        else:
+            scalar_params.append(p)
+
+    adamw_groups: list[dict] = []
+    if embed_params:
+        adamw_groups.append({"params": embed_params, "lr": lr_embed})
+    if head_params:
+        adamw_groups.append({"params": head_params, "lr": lr_head})
+    if scalar_params:
+        adamw_groups.append({"params": scalar_params, "lr": lr_scalar})
+
+    all_cuda = all(p.is_cuda for p in model.parameters() if p.requires_grad)
+    adamw_opt = AdamW(
+        adamw_groups,
+        betas=betas,
+        eps=eps,
+        weight_decay=weight_decay_adamw,
+        fused=all_cuda,
+    )
+
+    optimizers: list[Optimizer] = [adamw_opt]
+    if muon_params:
+        muon_opt = Muon(
+            muon_params,
+            lr=lr_muon,
+            weight_decay=weight_decay_muon,
+            momentum=momentum,
+            polar_express=polar_express,
+            cautious_wd=cautious_wd,
+        )
+        optimizers.append(muon_opt)
+
+    # Verify exact partition of trainable parameters.
+    assigned = [p for opt in optimizers for g in opt.param_groups for p in g["params"]]
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    if len(assigned) != len(trainable) or set(assigned) != set(trainable):
+        raise RuntimeError("Optimizer parameter partition does not match model parameters")
+
+    for opt in optimizers:
+        for group in opt.param_groups:
+            group["initial_lr"] = group["lr"]
+
+    return optimizers
+
+# ==================== diffusion_nanogpt/sampling.py ====================
+"""Inference samplers for Full MDLM parallel unmasking and Block Diffusion."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from .model import DiffusionGPT, EVAL_EPS, MASK_ID, REAL_VOCAB_SIZE
+
+
+def _sample_from_logits(
+    logits: Tensor,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Sample token IDs and their selection probabilities from `(B, T, V)` logits."""
+    real_logits = logits[..., :REAL_VOCAB_SIZE].float()
+    if temperature <= 0.0:
+        probs = F.softmax(real_logits, dim=-1)
+        conf, tokens = probs.max(dim=-1)
+        return tokens, conf
+
+    scaled = real_logits / temperature
+    if top_k is not None and 0 < top_k < scaled.size(-1):
+        topk_vals, _ = torch.topk(scaled, k=top_k, dim=-1)
+        cutoff = topk_vals[..., -1:]
+        scaled = scaled.masked_fill(scaled < cutoff, float("-inf"))
+
+    probs = F.softmax(scaled, dim=-1)
+    bsz, length, vocab = probs.shape
+    tokens = torch.multinomial(probs.reshape(-1, vocab), num_samples=1).view(bsz, length)
+    conf = probs.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
+    return tokens, conf
+
+
+@torch.no_grad()
+def sample_mdlm_parallel(
+    model: DiffusionGPT,
+    seq_len: int,
+    num_steps: int = 32,
+    batch_size: int = 1,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+    prompt: Tensor | None = None,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    """Confidence-based top-m parallel unmasking sampler for Full MDLM.
+
+    Starts from all `[MASK]` tokens (optionally preserving a clean `prompt` prefix),
+    and over `num_steps` denoiser passes unmasks the highest-confidence positions until
+    all tokens lie in the real GPT-2 vocabulary `[0, 50256]`.
+    """
+    if num_steps <= 0:
+        raise ValueError(f"num_steps must be positive, got {num_steps}")
+    dev = torch.device(device) if device is not None else next(model.parameters()).device
+
+    was_training = model.training
+    model.eval()
+    try:
+        x = torch.full((batch_size, seq_len), MASK_ID, dtype=torch.long, device=dev)
+        if prompt is not None:
+            p = prompt.to(device=dev, dtype=torch.long)
+            if p.ndim == 1:
+                p = p.unsqueeze(0).expand(batch_size, -1)
+            if p.size(0) != batch_size or p.size(1) > seq_len:
+                raise ValueError(
+                    f"Prompt shape {tuple(p.shape)} incompatible with (batch_size={batch_size}, seq_len={seq_len})"
+                )
+            x[:, : p.size(1)] = p
+
+        for step in range(num_steps):
+            is_masked = x == MASK_ID
+            if not bool(is_masked.any()):
+                break
+
+            t = is_masked.float().mean(dim=-1).clamp(min=EVAL_EPS, max=1.0)
+            logits = model.forward_eval_mdlm(x, t)
+            pred_tokens, conf = _sample_from_logits(logits, temperature=temperature, top_k=top_k)
+
+            steps_left = num_steps - step
+            for b in range(batch_size):
+                masked_idx = is_masked[b].nonzero(as_tuple=False).squeeze(-1)
+                remaining = int(masked_idx.numel())
+                if remaining == 0:
+                    continue
+                if steps_left == 1:
+                    k_unmask = remaining
+                else:
+                    k_unmask = min(remaining, max(1, math.ceil(remaining / steps_left)))
+                masked_conf = conf[b, masked_idx]
+                top_local = torch.topk(masked_conf, k=k_unmask, largest=True).indices
+                chosen = masked_idx[top_local]
+                x[b, chosen] = pred_tokens[b, chosen]
+
+        return x
+    finally:
+        if was_training:
+            model.train()
+
+
+@torch.no_grad()
+def sample_block_diffusion(
+    model: DiffusionGPT,
+    num_blocks: int,
+    block_size: int = 16,
+    steps_per_block: int = 8,
+    batch_size: int = 1,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+    prompt_blocks: Tensor | None = None,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    """Block-by-block diffusion sampler conditioning each block on clean earlier blocks.
+
+    Generates `num_blocks * block_size` tokens by iteratively unmasking each block
+    with `steps_per_block` confidence-based parallel steps, then committing the clean
+    block as prefix context for subsequent blocks.
+    """
+    if num_blocks <= 0 or block_size <= 0 or steps_per_block <= 0:
+        raise ValueError("num_blocks, block_size, and steps_per_block must all be positive")
+    dev = torch.device(device) if device is not None else next(model.parameters()).device
+    total_len = num_blocks * block_size
+
+    was_training = model.training
+    model.eval()
+    try:
+        x_clean = torch.zeros((batch_size, total_len), dtype=torch.long, device=dev)
+        x_noisy = torch.full((batch_size, total_len), MASK_ID, dtype=torch.long, device=dev)
+
+        start_block = 0
+        if prompt_blocks is not None:
+            p = prompt_blocks.to(device=dev, dtype=torch.long)
+            if p.ndim == 1:
+                p = p.unsqueeze(0).expand(batch_size, -1)
+            if p.size(0) != batch_size or p.size(1) % block_size != 0 or p.size(1) > total_len:
+                raise ValueError(
+                    f"prompt_blocks shape {tuple(p.shape)} must have length divisible by block_size={block_size} and <= {total_len}"
+                )
+            x_clean[:, : p.size(1)] = p
+            x_noisy[:, : p.size(1)] = p
+            start_block = p.size(1) // block_size
+
+        for blk in range(start_block, num_blocks):
+            b_start = blk * block_size
+            b_end = (blk + 1) * block_size
+            x_noisy[:, b_start:b_end] = MASK_ID
+
+            for step in range(steps_per_block):
+                block_view = x_noisy[:, b_start:b_end]
+                is_masked = block_view == MASK_ID
+                if not bool(is_masked.any()):
+                    break
+
+                # Current prefix length covers clean blocks < blk and noisy block blk.
+                t_blocks = torch.full(
+                    (batch_size, blk + 1), EVAL_EPS, dtype=torch.float32, device=dev
+                )
+                t_blocks[:, blk] = is_masked.float().mean(dim=-1).clamp(min=EVAL_EPS, max=1.0)
+
+                logits = model.forward_eval_block(
+                    x_noisy[:, :b_end],
+                    x_clean[:, :b_end],
+                    t_blocks,
+                    block_size=block_size,
+                )
+                block_logits = logits[:, b_start:b_end, :]
+                pred_tokens, conf = _sample_from_logits(
+                    block_logits, temperature=temperature, top_k=top_k
+                )
+
+                steps_left = steps_per_block - step
+                for b in range(batch_size):
+                    masked_idx = is_masked[b].nonzero(as_tuple=False).squeeze(-1)
+                    remaining = int(masked_idx.numel())
+                    if remaining == 0:
+                        continue
+                    if steps_left == 1:
+                        k_unmask = remaining
+                    else:
+                        k_unmask = min(remaining, max(1, math.ceil(remaining / steps_left)))
+                    masked_conf = conf[b, masked_idx]
+                    top_local = torch.topk(masked_conf, k=k_unmask, largest=True).indices
+                    chosen = masked_idx[top_local]
+                    x_noisy[b, b_start + chosen] = pred_tokens[b, chosen]
+
+            # Commit finalized block into the clean prefix stream.
+            x_clean[:, b_start:b_end] = x_noisy[:, b_start:b_end]
+
+        return x_clean
+    finally:
+        if was_training:
+            model.train()
+
+====================================================================================================
+Diffusion-NanoGPT | track=mdlm | dry_run=False | PyTorch 2.10.0+cu128 (CUDA 12.8) | NVIDIA H100 80GB HBM3 x 8
+Config | steps=2600 | global_bs=256 (local=32, mbs=32, accum=1) | seq_len=1024 | block_size=16 | eval_passes=2 | compile=True | flex=True | polar_express=True | seed=1337
+====================================================================================================
+Running 3 untimed synthetic warmup step(s)...
+step:325/2600 val_nelbo:5.046810 mean_w:1.0001 train_time:29.612s step_avg:91.11ms
+step:650/2600 val_nelbo:4.663112 mean_w:1.0001 train_time:58.418s step_avg:88.63ms
+step:975/2600 val_nelbo:4.508428 mean_w:1.0001 train_time:87.055s step_avg:88.11ms
+step:1300/2600 val_nelbo:4.421769 mean_w:1.0001 train_time:115.756s step_avg:88.31ms
+step:1625/2600 val_nelbo:4.333635 mean_w:1.0001 train_time:144.474s step_avg:88.36ms
+step:1950/2600 val_nelbo:4.222209 mean_w:1.0001 train_time:173.152s step_avg:88.24ms
+step:2275/2600 val_nelbo:4.115348 mean_w:1.0001 train_time:201.864s step_avg:88.35ms
+====================================================================================================
+HARNESS_VERSION: 1.0.0
+HARNESS_SHA256: 262ace703a5b6670ee5deb28b0a79e16df93ffbae0204dcd6c5c437cbbfde4dd
+CANARY: PASS
+FINAL_VAL_NELBO: 4.034424
+MEAN_WEIGHT: 0.999726
+MASK_FRACTION: 0.500655
+TRAIN_TIME_S: 230.579
+====================================================================================================
+Saved checkpoint to: ckpts/mdlm.pt
