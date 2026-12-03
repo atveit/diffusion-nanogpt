@@ -56,9 +56,9 @@ Full legalistic details and anti-gaming proofs live in **[`RULES.md`](RULES.md)*
 
 ## Quickstart
 
-### 0. Try Track 3 in 1 Click on Google Colab (T4 / L4 / A100)
+### 0. Try Track 3 in 1 Click on Google Colab (GPU: T4 / L4 / A100 · TPU: v5e / v6e via TorchTPU)
 
-No 8×H100 cluster required to experiment! Launch our auto-tuned single-GPU Track 3 notebook (20M unique FineWeb tokens, locked NELBO harness + canary checks, curve plot, and live bidirectional infilling):
+No 8×H100 cluster required to experiment! Launch our hardware-bilingual Track 3 notebook — auto-detects **NVIDIA GPUs (CUDA)** or **Google Cloud TPUs (`torch_tpu`)**, runs the locked NELBO harness + canary checks, plots your validation curve, and finishes with live bidirectional infilling:
 
 [![Open Track 3 in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/atveit/diffusion-nanogpt/blob/main/notebooks/track3_colab.ipynb)
 

@@ -34,7 +34,7 @@ def zeropower_via_newtonschulz5(
 
     compute_dtype = (
         torch.bfloat16
-        if (G.is_cuda and torch.cuda.is_bf16_supported())
+        if (G.is_cuda and torch.cuda.is_bf16_supported()) or G.device.type == "tpu"
         else torch.float32
     )
     X = G.to(dtype=compute_dtype)

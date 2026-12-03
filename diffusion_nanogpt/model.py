@@ -355,7 +355,7 @@ class DiffusionGPT(nn.Module):
         t_per_token: Tensor | None = None,
     ) -> Tensor:
         x = self.embed(input_ids)
-        if x.is_cuda and torch.cuda.is_bf16_supported():
+        if (x.is_cuda and torch.cuda.is_bf16_supported()) or x.device.type == "tpu":
             x = x.bfloat16()
         x = self.norm_in(x)
 
@@ -393,7 +393,7 @@ class DiffusionGPT(nn.Module):
     def _use_compiled_backbone(self, seq_len: int, device: torch.device) -> bool:
         return (
             self._compiled_backbone is not None
-            and device.type == "cuda"
+            and device.type in ("cuda", "tpu")
             and seq_len >= 256
         )
 

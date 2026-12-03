@@ -45,6 +45,11 @@ SOURCE_BUNDLE = _collect_source_bundle()
 import torch
 import torch.distributed as dist
 
+try:
+    import torch_tpu  # noqa: F401 - registers native PyTorch `tpu` device backend when installed
+except ImportError:
+    torch_tpu = None  # type: ignore[assignment]
+
 from diffusion_nanogpt import (
     EVAL_EPS,
     MIN_BLOCK_SIZE,
@@ -68,8 +73,12 @@ DEFAULT_STEPS = {
 }
 
 
+def _tpu_available() -> bool:
+    return bool(hasattr(torch, "tpu") and torch.tpu.is_available())
+
+
 def setup_distributed() -> tuple[torch.device, int, int, bool]:
-    """Initialize DDP when launched under torchrun; otherwise run single-process."""
+    """Initialize DDP when launched under torchrun; otherwise run single-process (CUDA, TPU, or CPU)."""
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         rank = int(os.environ["RANK"])
         world_size = int(os.environ["WORLD_SIZE"])
@@ -84,15 +93,24 @@ def setup_distributed() -> tuple[torch.device, int, int, bool]:
         dist.barrier()
         return device, rank, world_size, True
 
-    device = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
-    if device.type == "cuda":
+    if torch.cuda.is_available():
+        device = torch.device("cuda", 0)
         torch.cuda.set_device(device)
+    elif _tpu_available():
+        device = torch.device("tpu")
+    else:
+        device = torch.device("cpu")
     return device, 0, 1, False
 
 
 def sync_device(device: torch.device, use_dist: bool) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+    elif device.type == "tpu":
+        if hasattr(torch, "tpu") and hasattr(torch.tpu, "synchronize"):
+            torch.tpu.synchronize()
+        elif hasattr(torch, "accelerator") and hasattr(torch.accelerator, "synchronize"):
+            torch.accelerator.synchronize()
     if use_dist:
         dist.barrier()
 
@@ -108,6 +126,8 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    elif _tpu_available() and hasattr(torch.tpu, "manual_seed"):
+        torch.tpu.manual_seed(seed)
 
 
 def update_learning_rates(
@@ -346,7 +366,7 @@ def main() -> int:
         val_every = args.val_every if args.val_every is not None else 250
         eval_passes = args.eval_passes if args.eval_passes is not None else 2
         warmup_steps = args.warmup_steps if args.warmup_steps is not None else 3
-        use_compile = args.compile if args.compile is not None else (device.type == "cuda")
+        use_compile = args.compile if args.compile is not None else (device.type in ("cuda", "tpu"))
     use_flex = (
         args.use_flex
         if args.use_flex is not None
@@ -394,10 +414,19 @@ def main() -> int:
     # Embed full source code in log file (not console).
     print0(SOURCE_BUNDLE, console=False, log=True)
     print0("=" * 100, console=False, log=True)
-    hw = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
+    if device.type == "cuda":
+        hw = torch.cuda.get_device_name(device)
+    elif device.type == "tpu":
+        hw = (
+            torch.tpu.get_device_name(0)
+            if hasattr(torch, "tpu") and hasattr(torch.tpu, "get_device_name")
+            else "Google TPU (TorchTPU)"
+        )
+    else:
+        hw = "CPU"
     print0(
         f"Diffusion-NanoGPT | track={args.track} | dry_run={args.dry_run} | "
-        f"PyTorch {torch.__version__} (CUDA {torch.version.cuda}) | {hw} x {world_size}",
+        f"PyTorch {torch.__version__} ({device.type.upper()}) | {hw} x {world_size}",
         console=True,
         log=True,
     )
@@ -429,7 +458,10 @@ def main() -> int:
     if use_compile:
         # Standard torch.compile(dynamic=False) without banned inductor flags (RULES.md §4.4).
         # Stored separately so short canary checks (seq_len=64) run in eager mode without recompiling.
-        model._compiled_backbone = torch.compile(model._forward_backbone, dynamic=False)
+        compile_kwargs = {"backend": "tpu"} if device.type == "tpu" else {}
+        model._compiled_backbone = torch.compile(
+            model._forward_backbone, dynamic=False, **compile_kwargs
+        )
 
     optimizers = build_optimizers(
         model,
