@@ -10,6 +10,7 @@
   <img src="https://img.shields.io/badge/Eval-Locked_NELBO_%2B_Canary-4ca972?style=flat-square&labelColor=eaf6ef" alt="Locked NELBO + Canary" />
   <a href="https://github.com/atveit/diffusion-picogpt"><img src="https://img.shields.io/badge/Inference_Sibling-diffusion--picogpt-7e74d4?style=flat-square&labelColor=f0eefc" alt="diffusion-picogpt" /></a>
   <a href="https://amund.blog/diffusion-nanogpt-speedrun/"><img src="https://img.shields.io/badge/Blog-Benchmark_Post-d9913b?style=flat-square&labelColor=fdf3e7" alt="Diffusion-NanoGPT Blog Post" /></a>
+  <a href="https://colab.research.google.com/github/atveit/diffusion-nanogpt/blob/main/notebooks/track3_colab.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open Track 3 in Colab" /></a>
 </p>
 
 This repository hosts the **Diffusion-NanoGPT Speedrun** — a competitive benchmark inspired by [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt), searching for the fastest algorithms to train discrete **Masked Diffusion** and **Block Diffusion** language models on **8× NVIDIA H100 SXM GPUs** using the [FineWeb](https://huggingface.co/datasets/HuggingFaceFW/fineweb) dataset.
@@ -54,6 +55,12 @@ Full legalistic details and anti-gaming proofs live in **[`RULES.md`](RULES.md)*
 ---
 
 ## Quickstart
+
+### 0. Try Track 3 in 1 Click on Google Colab (T4 / L4 / A100)
+
+No 8×H100 cluster required to experiment! Launch our auto-tuned single-GPU Track 3 notebook (20M unique FineWeb tokens, locked NELBO harness + canary checks, curve plot, and live bidirectional infilling):
+
+[![Open Track 3 in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/atveit/diffusion-nanogpt/blob/main/notebooks/track3_colab.ipynb)
 
 ### 1. Install dependencies & download FineWeb10B shards
 ```bash
