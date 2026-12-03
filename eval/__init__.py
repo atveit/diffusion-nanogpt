@@ -1,0 +1,43 @@
+"""Locked evaluation harness exports for Diffusion-NanoGPT."""
+
+from eval.harness import (
+    EOT_ID,
+    EVAL_EPS,
+    EVAL_SEED,
+    EVAL_STRATA,
+    HARNESS_VERSION,
+    MASK_ID,
+    MIN_BLOCK_SIZE,
+    PADDED_VOCAB_SIZE,
+    REAL_VOCAB_SIZE,
+    TRACK3_MAX_TOKENS,
+    VAL_SEQ_LEN,
+    VAL_TOKENS,
+    VALID_TRACKS,
+    evaluate_nelbo,
+    get_harness_sha256,
+    load_val_tokens,
+    run_canary_checks,
+    sample_eval_batch_masks,
+)
+
+__all__ = [
+    "HARNESS_VERSION",
+    "REAL_VOCAB_SIZE",
+    "MASK_ID",
+    "PADDED_VOCAB_SIZE",
+    "EOT_ID",
+    "VAL_TOKENS",
+    "VAL_SEQ_LEN",
+    "EVAL_EPS",
+    "EVAL_STRATA",
+    "EVAL_SEED",
+    "MIN_BLOCK_SIZE",
+    "TRACK3_MAX_TOKENS",
+    "VALID_TRACKS",
+    "get_harness_sha256",
+    "load_val_tokens",
+    "sample_eval_batch_masks",
+    "run_canary_checks",
+    "evaluate_nelbo",
+]

@@ -1,0 +1,12 @@
+numpy
+scipy
+tqdm
+# Install PyTorch 2.10 from the cu128 wheel index on CUDA 13 images:
+#   pip install torch==2.10 --index-url https://download.pytorch.org/whl/cu128
+torch==2.10
+huggingface-hub==1.29.0
+kernels==0.16.1
+setuptools
+typing-extensions==4.15.0
+datasets
+tiktoken

@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Training logs & downloaded FineWeb shards
+logs/
+data/fineweb10B/
+*.pt
+*.pth
+*.safetensors
+
+# OS & editor junk
+.DS_Store
+.vscode/
+.idea/
+.env
