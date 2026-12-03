@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/Tracks-4_Official-2a9d8f?style=flat-square&labelColor=e6f4f1" alt="4 Official Tracks" />
   <img src="https://img.shields.io/badge/Eval-Locked_NELBO_%2B_Canary-4ca972?style=flat-square&labelColor=eaf6ef" alt="Locked NELBO + Canary" />
   <a href="https://github.com/atveit/diffusion-picogpt"><img src="https://img.shields.io/badge/Inference_Sibling-diffusion--picogpt-7e74d4?style=flat-square&labelColor=f0eefc" alt="diffusion-picogpt" /></a>
-  <a href="https://amund.blog/diffusion-picogpt-lean4/"><img src="https://img.shields.io/badge/Blog-Part_1_Live-d9913b?style=flat-square&labelColor=fdf3e7" alt="Part 1 Blog Post" /></a>
+  <a href="https://amund.blog/diffusion-nanogpt-speedrun/"><img src="https://img.shields.io/badge/Blog-Benchmark_Post-d9913b?style=flat-square&labelColor=fdf3e7" alt="Diffusion-NanoGPT Blog Post" /></a>
 </p>
 
 This repository hosts the **Diffusion-NanoGPT Speedrun** — a competitive benchmark inspired by [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt), searching for the fastest algorithms to train discrete **Masked Diffusion** and **Block Diffusion** language models on **8× NVIDIA H100 SXM GPUs** using the [FineWeb](https://huggingface.co/datasets/HuggingFaceFW/fineweb) dataset.
